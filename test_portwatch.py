@@ -684,39 +684,560 @@ class PolicyNotes(unittest.TestCase):
     def test_an_audit_that_could_not_run_is_logged_not_noted(self):
         self.assertIsNone(pw.policy_note("RESULT: matches policy\nDEFAULTS: not audited (RSR 7.5.7.15 source not downloadable: offline)\n"))
 
-    def test_a_newer_install_than_the_policy_was_judged_on_asks_for_a_review(self):
-        self.assertIsNone(pw.update_note(["7.5.7.14"], "7.5.7.14"))
-        self.assertEqual("Rotation Solver Reborn 7.5.8.2 is installed but the policy was judged on 7.5.7.14; its new options need a review",
-                         pw.update_note(["7.5.7.14", "7.5.8.2", "bak"], "7.5.7.14"))
-        self.assertIsNone(pw.update_note([], "7.5.7.14"))
+    LEAD = "Rotation Solver Reborn 7.5.8.3 is installed but the policy was judged on 7.5.8.2"
+    GAME = [("pid", 0, 0, 0)]
+    DAY = 86400
+
+    def test_the_newest_installed_version_is_found_among_other_folders(self):
+        self.assertEqual("7.5.8.2", pw.newest_version(["7.5.7.14", "7.5.8.2", "bak"]))
+        self.assertEqual("7.5.10.1", pw.newest_version(["7.5.9.9", "7.5.10.1"]))
+        self.assertIsNone(pw.newest_version(["bak"]))
+        self.assertTrue(pw.newer("7.5.10.1", "7.5.9.9"))
+        self.assertFalse(pw.newer("7.5.8.3", ""))
+
+    def test_the_comparison_verdict_needs_its_line_and_its_exit_code_to_agree(self):
+        self.assertEqual(("none", None), pw.compared("release 1 -> 2\nCHANGES: none\n", 0))
+        self.assertEqual(("changed", "1 setting added (X)"), pw.compared("release 1 -> 2\n  setting added: X\nCHANGES: 1 setting added (X)\n", 1))
+        self.assertEqual(("failed", "no source tag for RSR 2 yet"), pw.compared("CHANGES: not compared (no source tag for RSR 2 yet)\n", 2))
+        self.assertEqual(("failed", "the checker gave no verdict"), pw.compared("Traceback (most recent call last):\n", 1))
+        self.assertEqual(("failed", "not compared (ValueError: cut"), pw.compared("CHANGES: not compared (ValueError: cut\nshort)\n", 2))
+        self.assertEqual("failed", pw.compared("CHANGES: none\n", 1)[0])
+        self.assertEqual("failed", pw.compared("CHANGES: 1 setting added (X)\n", 0)[0])
+
+    def test_a_relevant_change_is_a_note_at_once_and_any_other_change_after_the_wait(self):
+        self.assertIsNone(pw.update_note("7.5.8.2", "7.5.8.2", "changed", "x", 0, 0, None))
+        self.assertIsNone(pw.update_note(None, "7.5.8.2", None, None, 0, 0, None))
+        self.assertEqual(self.LEAD + "; to review: 1 setting added (X)", pw.update_note("7.5.8.3", "7.5.8.2", "changed", "1 setting added (X)", 0, 0, None))
+        self.assertIsNone(pw.update_note("7.5.8.3", "7.5.8.2", "none", None, pw.REVIEW_AFTER - 1, 0, None))
+        self.assertEqual(self.LEAD + "; the review of its changes has waited 7 days", pw.update_note("7.5.8.3", "7.5.8.2", "none", None, pw.REVIEW_AFTER, 0, None))
+
+    def test_a_comparison_that_keeps_failing_becomes_a_note_and_never_hides_what_is_known(self):
+        self.assertIsNone(pw.update_note("7.5.8.3", "7.5.8.2", None, None, 0, pw.COMPARE_GRACE - 1, "offline"))
+        self.assertEqual(self.LEAD + "; the two could not be compared (offline), so it needs a review",
+                         pw.update_note("7.5.8.3", "7.5.8.2", None, None, 0, pw.COMPARE_GRACE, "offline"))
+        self.assertEqual(self.LEAD + "; to review: 1 setting added (X)", pw.update_note("7.5.8.3", "7.5.8.2", "changed", "1 setting added (X)", 0, 5, "offline"))
+        self.assertEqual(self.LEAD + "; to review: 1 setting added (X); the newest release could not be compared (offline)",
+                         pw.update_note("7.5.8.3", "7.5.8.2", "changed", "1 setting added (X)", 0, pw.COMPARE_GRACE, "offline"))
+        self.assertEqual(self.LEAD + "; the review of its changes has waited 7 days", pw.update_note("7.5.8.3", "7.5.8.2", "none", None, pw.REVIEW_AFTER, 5, "offline"))
+
+    def update_watch(self, judged, installed, answers):
+        """A watch over a temporary policy file, plugin folder and state file; `answers` are what the comparison returns, in
+        order, the last one repeating. The comparison runs in place unless a test swaps `spawn`."""
+        folder, policy, state = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "policy.json"), os.path.join(tempfile.mkdtemp(), "state.json")
+        for version in installed:
+            os.mkdir(os.path.join(folder, version))
+        self.judge(policy, judged)
+        saved = (pw.RSR_POLICY, pw.RSR_PLUGIN_DIR, pw.set_attention, pw.log)
+        self.addCleanup(lambda: [setattr(pw, name, value) for name, value in zip(("RSR_POLICY", "RSR_PLUGIN_DIR", "set_attention", "log"), saved)])
+        said = []
+        pw.RSR_POLICY, pw.RSR_PLUGIN_DIR, pw.log = policy, folder, said.append
+        notes, asked, checks = [], [], []
+        pw.set_attention = lambda source, note: (notes if source == "RSRUpdate" else checks).append((source, note))
+
+        def make(state_path=state):
+            watch = pw.PolicyWatch(state_path=state_path)
+            watch.run = lambda: None
+            watch.spawn = lambda work: work()
+            watch.compare = lambda judged, newest: (asked.append((judged, newest)), answers[min(len(asked), len(answers)) - 1])[1]
+            return watch
+        make.checks = checks
+        return make, notes, asked, folder, policy, state, said
+
+    @staticmethod
+    def judge(policy, version):
+        with open(policy, "w") as f:
+            json.dump({"judged_on": version}, f)
 
     def test_the_version_note_follows_the_policy_file_without_a_close(self):
-        folder, policy = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "policy.json")
-        os.mkdir(os.path.join(folder, "7.5.8.3"))
-        with open(policy, "w") as f:
-            json.dump({"judged_on": "7.5.8.2"}, f)
-        saved = (pw.RSR_POLICY, pw.RSR_PLUGIN_DIR, pw.set_attention)
-        self.addCleanup(lambda: (setattr(pw, "RSR_POLICY", saved[0]), setattr(pw, "RSR_PLUGIN_DIR", saved[1]), setattr(pw, "set_attention", saved[2])))
-        pw.RSR_POLICY, pw.RSR_PLUGIN_DIR = policy, folder
-        notes = []
-        pw.set_attention = lambda source, note: notes.append((source, note))
-        watch = pw.PolicyWatch()
-        watch.run = lambda: None
-        watch.tick(1000.0, games=[("pid", 0, 0, 0)])   # the game is up: the version note is judged all the same
+        make, notes, asked, _, policy, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        watch = make()
+        watch.tick(1000.0, games=self.GAME)
         self.assertEqual(1, len(notes))
         self.assertEqual("RSRUpdate", notes[0][0])
-        self.assertIn("7.5.8.3 is installed but the policy was judged on 7.5.8.2", notes[0][1])
-        watch.tick(1003.0, games=[("pid", 0, 0, 0)])   # nothing changed: no rewrite
-        self.assertEqual(1, len(notes))
-        with open(policy, "w") as f:
-            json.dump({"judged_on": "7.5.8.3"}, f)
-        watch.tick(1006.0, games=[("pid", 0, 0, 0)])   # the policy caught up: cleared on the next pass
+        self.assertIn(self.LEAD + "; to review: 1 setting added (X) at ", notes[0][1])
+        watch.tick(1003.0, games=self.GAME)
+        self.assertEqual((1, [("7.5.8.2", "7.5.8.3")]), (len(notes), asked))
+        self.judge(policy, "7.5.8.3")
+        watch.tick(1006.0, games=self.GAME)
         self.assertEqual(("RSRUpdate", None), notes[-1])
+        self.assertFalse(os.path.exists(state))
+
+    def test_a_release_with_nothing_relevant_waits_seven_days_from_the_first_unreviewed_one(self):
+        make, notes, asked, folder, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None), ("none", None), ("changed", "1 rotation option added (SMN_Reborn X)")])
+        watch = make()
+        watch.tick(1000.0, games=[])
+        self.assertEqual([("RSRUpdate", None)], notes)
+        os.mkdir(os.path.join(folder, "7.5.8.4"))
+        watch.tick(1000.0 + 3 * self.DAY, games=[])
+        self.assertEqual((1, 2), (len(notes), len(asked)))
+        watch.tick(1000.0 + pw.REVIEW_AFTER - 1, games=[])
+        self.assertEqual(1, len(notes))
+        watch.tick(1000.0 + pw.REVIEW_AFTER, games=[])
+        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.2; the review of its changes has waited 7 days", notes[-1][1])
+        os.mkdir(os.path.join(folder, "7.5.8.5"))
+        watch.tick(1000.0 + pw.REVIEW_AFTER + 4, games=[])
+        self.assertIn("7.5.8.5 is installed but the policy was judged on 7.5.8.2; to review: 1 rotation option added (SMN_Reborn X)", notes[-1][1])
+        self.assertEqual(3, len(asked))
+
+    def test_a_review_that_stops_short_of_the_installed_version_keeps_that_versions_own_wait(self):
+        make, notes, _, folder, policy, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None)])
+        watch = make()
+        watch.tick(1000.0, games=[])
+        os.mkdir(os.path.join(folder, "7.5.8.4"))
+        watch.tick(1000.0 + 3 * self.DAY, games=[])
+        self.judge(policy, "7.5.8.3")
+        watch.tick(1000.0 + 7 * self.DAY, games=[])
+        watch.tick(1000.0 + 10 * self.DAY - 1, games=[])
+        self.assertEqual([("RSRUpdate", None)], notes)
+        watch.tick(1000.0 + 10 * self.DAY, games=[])
+        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.3; the review of its changes has waited 7 days", notes[-1][1])
+
+    def test_a_failed_comparison_is_retried_and_noted_only_while_it_keeps_failing(self):
+        make, notes, asked, _, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("failed", "offline"), ("failed", "offline"), ("failed", "offline"), ("none", None)])
+        watch = make()
+        watch.tick(1000.0, games=self.GAME)
+        watch.tick(1000.0 + pw.COMPARE_RETRY - 1, games=self.GAME)
+        self.assertEqual(([("RSRUpdate", None)], 1), (notes, len(asked)))
+        watch.tick(1000.0 + pw.COMPARE_RETRY, games=self.GAME)
+        self.assertEqual((1, 2), (len(notes), len(asked)))
+        watch.tick(1000.0 + pw.COMPARE_GRACE, games=self.GAME)
+        self.assertIn("the two could not be compared (offline), so it needs a review", notes[-1][1])
+        watch.tick(1000.0 + pw.COMPARE_GRACE + pw.COMPARE_RETRY, games=self.GAME)
+        self.assertEqual((("RSRUpdate", None), 4), (notes[-1], len(asked)))
+
+    def test_a_standing_note_stays_while_a_newer_release_cannot_be_compared(self):
+        make, notes, _, folder, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)"), ("failed", "offline")])
+        watch = make()
+        watch.tick(1000.0, games=self.GAME)
+        os.mkdir(os.path.join(folder, "7.5.8.4"))
+        watch.tick(2000.0, games=self.GAME)
+        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.2; to review: 1 setting added (X) at ", notes[-1][1])
+        watch.tick(2000.0 + pw.COMPARE_GRACE, games=self.GAME)
+        self.assertIn("to review: 1 setting added (X); the newest release could not be compared (offline) at ", notes[-1][1])
+        self.assertTrue(all(note for _, note in notes))
+
+    def test_a_weekly_note_stays_while_a_newer_release_cannot_be_compared(self):
+        make, notes, _, folder, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None), ("failed", "offline")])
+        watch = make()
+        watch.tick(1000.0, games=[])
+        watch.tick(1000.0 + pw.REVIEW_AFTER, games=[])
+        os.mkdir(os.path.join(folder, "7.5.8.4"))
+        watch.tick(1000.0 + pw.REVIEW_AFTER + 60, games=[])
+        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.2; the review of its changes has waited 7 days", notes[-1][1])
+        self.assertEqual(1, sum(1 for _, note in notes if note is None))
+
+    def test_a_plugin_folder_without_a_version_is_waited_out_before_the_note_is_dropped(self):
+        make, notes, asked, folder, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        watch = make()
+        watch.tick(1000.0, games=self.GAME)
+        os.rmdir(os.path.join(folder, "7.5.8.3"))
+        watch.tick(1004.0, games=self.GAME)
+        watch.tick(1000.0 + pw.ABSENT_GRACE - 1, games=self.GAME)
+        self.assertEqual(1, len(notes))
+        os.mkdir(os.path.join(folder, "7.5.8.3"))
+        watch.tick(1000.0 + pw.ABSENT_GRACE + 60, games=self.GAME)
+        self.assertEqual((1, 1), (len(notes), len(asked)))
+        os.rmdir(os.path.join(folder, "7.5.8.3"))
+        watch.tick(5000.0, games=self.GAME)
+        watch.tick(5000.0 + pw.ABSENT_GRACE, games=self.GAME)
+        self.assertEqual(("RSRUpdate", None), notes[-1])
+        self.assertFalse(os.path.exists(state))
+
+    def test_a_restart_keeps_the_wait_the_verdict_and_the_time_on_the_note(self):
+        make, notes, asked, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None)])
+        make().tick(1000.0, games=[])
+        with open(state) as f:
+            self.assertEqual({"7.5.8.3": 1000.0}, json.load(f)["seen"])
+        self.assertEqual(["state.json"], os.listdir(os.path.dirname(state)))
+        make().tick(1000.0 + pw.REVIEW_AFTER, games=[])
+        first = notes[-1][1]
+        self.assertIn("has waited 7 days at ", first)
+        make().tick(1000.0 + pw.REVIEW_AFTER + 7200, games=[])
+        self.assertEqual((first, 1), (notes[-1][1], len(asked)))
+
+    def test_a_state_file_that_cannot_be_written_costs_one_comparison_not_one_per_pass(self):
+        make, notes, asked, _, _, state, said = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None)])
+        watch = make(state_path=os.path.join(os.path.dirname(state), "missing", "state.json"))
+        for step in range(4):
+            watch.tick(1000.0 + 4 * step, games=[])
+        self.assertEqual(1, len(asked))
+        self.assertEqual(1, sum("could not be written" in line for line in said))
+        watch.tick(1000.0 + pw.REVIEW_AFTER, games=[])
+        self.assertIn("has waited 7 days", notes[-1][1])
+
+    def test_an_unreadable_or_misshapen_state_file_starts_the_wait_now_instead_of_failing(self):
+        for damaged in ("{not json", "[]", '{"judged_on": 5}', '{"judged_on": "7.5.8.2", "seen": {"7.5.8.3": "soon"}, "verdict": "none", "failure": {"newest": 3}, "noted": 1}'):
+            make, notes, _, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None)])
+            with open(state, "w") as f:
+                f.write(damaged)
+            make().tick(5000.0, games=[])
+            with open(state) as f:
+                self.assertEqual({"7.5.8.3": 5000.0}, json.load(f)["seen"])
+            self.assertEqual([("RSRUpdate", None)], notes)
+
+    def test_times_from_a_clock_that_was_ahead_do_not_hold_the_wait_or_the_retries_up(self):
+        make, notes, asked, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("failed", "offline")])
+        with open(state, "w") as f:
+            json.dump({"judged_on": "7.5.8.2", "seen": {"7.5.8.3": 9e9},
+                       "failure": {"newest": "7.5.8.3", "lists": pw.lists_mark({}), "since": 9e9, "at": 9e9, "why": "offline"}}, f)
+        watch = make()
+        watch.tick(1000.0, games=[])
+        self.assertEqual(0, len(asked))
+        watch.tick(1000.0 + pw.COMPARE_RETRY, games=[])
+        self.assertEqual(1, len(asked))
+        watch.tick(1000.0 + pw.COMPARE_GRACE, games=[])
+        self.assertIn("could not be compared (offline)", notes[-1][1])
+
+    def test_the_comparison_runs_off_the_loop_and_only_one_at_a_time(self):
+        make, notes, asked, folder, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)"), ("none", None)])
+        watch, waiting = make(), []
+        watch.spawn = waiting.append
+        watch.tick(1000.0, games=self.GAME)
+        watch.tick(1004.0, games=self.GAME)
+        self.assertEqual((1, 0, [("RSRUpdate", None)]), (len(waiting), len(asked), notes))
+        os.mkdir(os.path.join(folder, "7.5.8.4"))
+        watch.tick(1008.0, games=self.GAME)
+        self.assertEqual(1, len(waiting))
+        waiting.pop()()
+        watch.tick(1012.0, games=self.GAME)
+        self.assertEqual((1, 2), (len(waiting), len(notes)))
+        watch.tick(1016.0, games=self.GAME)
+        self.assertEqual(1, len(waiting))
+        waiting.pop()()
+        watch.tick(1020.0, games=self.GAME)
+        self.assertEqual([("7.5.8.2", "7.5.8.3"), ("7.5.8.2", "7.5.8.4")], asked)
+        self.assertEqual((0, ("RSRUpdate", None)), (len(waiting), notes[-1]))
+
+    def test_the_checker_is_run_with_both_versions_and_any_failure_to_run_it_is_a_verdict(self):
+        make, _, _, _, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None)])
+        watch, calls = pw.PolicyWatch(state_path=os.path.join(tempfile.mkdtemp(), "state.json")), []
+        saved = pw.subprocess.run
+        self.addCleanup(lambda: setattr(pw.subprocess, "run", saved))
+
+        class Done:
+            stdout, returncode = "CHANGES: none\n", 0
+        pw.subprocess.run = lambda cmd, **kw: (calls.append(cmd), Done)[1]
+        self.assertEqual(("none", None), watch.compare("7.5.8.2", "7.5.8.3"))
+        self.assertEqual([pw.RSR_CHECK, "--release-changes", "7.5.8.2", "7.5.8.3"], calls[0][1:])
+
+        def broken(cmd, **kw):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        pw.subprocess.run = broken
+        self.assertEqual("failed", watch.compare("7.5.8.2", "7.5.8.3")[0])
+
+    def test_a_fault_in_the_version_check_leaves_the_review_note_alone_and_costs_no_second_comparison(self):
+        make, notes, asked, _, _, _, said = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        watch, tries, sound = make(), [], pw.update_note
+        self.addCleanup(lambda: setattr(pw, "update_note", sound))
+        watch.tick(1000.0, games=[])
+        self.assertEqual((1, [("RSRCheck", None)]), (len(notes), make.checks))
+
+        def broken(*args):
+            tries.append(1)
+            raise RuntimeError(f"boom {len(tries)}")
+        pw.update_note = broken
+        for step in range(1, 6):
+            watch.tick(1000.0 + 4 * step, games=[])
+        self.assertEqual((1, 1, 1), (len(tries), len(notes), sum("the check failed" in line for line in said)))
+        watch.tick(1004.0 + pw.COMPARE_RETRY, games=[])
+        self.assertEqual((2, 1, 1), (len(tries), len(notes), len(make.checks)))
+        watch.tick(1004.0 + pw.COMPARE_GRACE, games=[])
+        watch.tick(1004.0 + pw.COMPARE_GRACE + pw.COMPARE_RETRY, games=[])
+        self.assertEqual(2, len(make.checks))
+        self.assertIn("the check for Rotation Solver Reborn updates keeps failing (RuntimeError('boom ", make.checks[-1][1])
+        pw.update_note = sound
+        watch.tick(1004.0 + pw.COMPARE_GRACE + 2 * pw.COMPARE_RETRY, games=[])
+        self.assertEqual((("RSRCheck", None), 1, 1), (make.checks[-1], len(notes), len(asked)))
+        self.assertEqual(1, sum("works again" in line for line in said))
+
+    def test_a_fault_right_after_a_verdict_arrives_does_not_lose_the_verdict(self):
+        make, notes, asked, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        watch, sound = make(), pw.update_note
+        self.addCleanup(lambda: setattr(pw, "update_note", sound))
+
+        def broken(*args):
+            raise RuntimeError("boom")
+        pw.update_note = broken
+        watch.tick(1000.0, games=[])
+        with open(state) as f:
+            self.assertEqual("changed", json.load(f)["verdict"]["outcome"])
+        pw.update_note = sound
+        watch.tick(1000.0 + pw.COMPARE_RETRY, games=[])
+        self.assertEqual(1, len(asked))
+        self.assertIn("to review: 1 setting added (X)", notes[-1][1])
+
+    def test_a_clock_set_back_after_a_fault_or_an_empty_folder_does_not_postpone_them(self):
+        make, notes, asked, folder, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        watch, sound = make(), pw.update_note
+        self.addCleanup(lambda: setattr(pw, "update_note", sound))
+
+        def broken(*args):
+            raise RuntimeError("boom")
+        pw.update_note = broken
+        watch.tick(90000.0, games=[])
+        pw.update_note = sound
+        watch.tick(1000.0, games=[])
+        watch.tick(1000.0 + pw.COMPARE_RETRY, games=[])
+        self.assertIn("to review: 1 setting added (X)", notes[-1][1])
+        os.rmdir(os.path.join(folder, "7.5.8.3"))
+        watch.tick(90000.0, games=[])
+        watch.tick(2000.0, games=[])
+        watch.tick(2000.0 + pw.ABSENT_GRACE, games=[])
+        self.assertEqual(("RSRUpdate", None), notes[-1])
+
+    def test_a_note_about_failing_comparisons_stays_when_a_newer_release_fails_too(self):
+        make, notes, asked, folder, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("failed", "offline")])
+        watch = make()
+        watch.tick(1000.0, games=[])
+        watch.tick(1000.0 + pw.COMPARE_GRACE + 600, games=[])
+        self.assertIn("7.5.8.3 is installed but the policy was judged on 7.5.8.2; the two could not be compared (offline)", notes[-1][1])
+        os.mkdir(os.path.join(folder, "7.5.8.4"))
+        watch.tick(1000.0 + pw.COMPARE_GRACE + 604, games=[])
+        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.2; the two could not be compared (offline)", notes[-1][1])
+        self.assertEqual(1, sum(1 for _, note in notes if note is None))
+        self.assertEqual(("7.5.8.2", "7.5.8.4"), asked[-1])
+
+    def test_a_verdict_for_the_release_before_is_kept_when_a_newer_one_arrived_meanwhile(self):
+        make, notes, asked, folder, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)"), ("failed", "no source tag yet")])
+        watch, waiting = make(), []
+        watch.spawn = waiting.append
+        watch.tick(1000.0, games=self.GAME)
+        os.mkdir(os.path.join(folder, "7.5.8.4"))
+        waiting.pop()()
+        watch.tick(1004.0, games=self.GAME)
+        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.2; to review: 1 setting added (X) at ", notes[-1][1])
+        self.assertEqual("7.5.8.3", watch.state["verdict"]["newest"])
+        waiting.pop()()
+        watch.tick(1008.0, games=self.GAME)
+        self.assertEqual([("7.5.8.2", "7.5.8.3"), ("7.5.8.2", "7.5.8.4")], asked)
+        self.assertEqual(2, len(notes))
+        watch.tick(1008.0 + pw.COMPARE_GRACE, games=self.GAME)
+        waiting.pop()()
+        watch.tick(1012.0 + pw.COMPARE_GRACE, games=self.GAME)
+        self.assertIn("to review: 1 setting added (X); the newest release could not be compared (no source tag yet) at ", notes[-1][1])
+
+    def test_a_note_that_could_not_be_written_is_tried_again_until_it_is(self):
+        make, notes, asked, _, _, _, said = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        watch, refused = make(), []
+        recorder = pw.set_attention
+
+        def unwritable(source, note):
+            if source == "RSRUpdate" and len(refused) < 2:
+                refused.append(note)
+                return False
+            return recorder(source, note)
+        pw.set_attention = unwritable
+        watch.tick(1000.0, games=[])
+        watch.tick(1004.0, games=[])
+        self.assertEqual((2, 0), (len(refused), len(notes)))
+        watch.tick(1008.0, games=[])
+        self.assertIn("to review: 1 setting added (X)", notes[-1][1])
+        self.assertEqual((1, 1), (len(asked), sum("could not be written" in line for line in said)))
+
+    def test_after_a_night_off_a_failure_counts_again_only_once_a_try_of_this_run_failed(self):
+        make, notes, asked, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("failed", "offline")])
+        stored = {"judged_on": "7.5.8.2", "seen": {"7.5.8.3": 1000.0},
+                  "failure": {"newest": "7.5.8.3", "lists": pw.lists_mark({"judged_on": "7.5.8.2"}), "since": 1000.0, "at": 1000.0, "why": "offline"}}
+        with open(state, "w") as f:
+            json.dump(stored, f)
+        watch, waiting = make(), []
+        watch.spawn = waiting.append
+        watch.tick(1000.0 + 10 * 3600, games=[])
+        self.assertEqual(([("RSRUpdate", None)], 1), (notes, len(waiting)))
+        waiting.pop()()
+        watch.tick(1004.0 + 10 * 3600, games=[])
+        self.assertIn("the two could not be compared (offline), so it needs a review", notes[-1][1])
+        with open(state) as f:
+            stored = json.load(f)
+        self.assertTrue(stored["failure"]["told"])
+        again, waiting = make(), []
+        again.spawn = waiting.append
+        again.tick(1004.0 + 20 * 3600, games=[])
+        self.assertIn("the two could not be compared (offline), so it needs a review", notes[-1][1])
+        self.assertEqual(1, sum(1 for _, note in notes if note is None))
+
+    def test_a_failure_counts_as_told_only_once_its_note_was_written(self):
+        make, notes, asked, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("failed", "offline")])
+        watch, recorder, refuse = make(), pw.set_attention, [True]
+        pw.set_attention = lambda source, note: False if refuse[0] and source == "RSRUpdate" and note else recorder(source, note)
+        watch.tick(1000.0, games=[])
+        watch.tick(1000.0 + pw.COMPARE_GRACE, games=[])
+        with open(state) as f:
+            self.assertFalse(json.load(f)["failure"]["told"])
+        refuse[0] = False
+        watch.tick(1004.0 + pw.COMPARE_GRACE, games=[])
+        self.assertIn("could not be compared (offline)", notes[-1][1])
+        with open(state) as f:
+            self.assertTrue(json.load(f)["failure"]["told"])
+
+    def test_a_stored_note_about_a_failing_comparison_counts_as_told_and_a_try_stays_recent_for_three_retries(self):
+        make, notes, _, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("failed", "offline")])
+        stored = {"judged_on": "7.5.8.2", "seen": {"7.5.8.3": 1000.0}, "noted": "x; the two could not be compared (offline), so it needs a review", "noted_at": 5000.0,
+                  "failure": {"newest": "7.5.8.3", "lists": pw.lists_mark({"judged_on": "7.5.8.2"}), "since": 1000.0, "at": 5000.0, "why": "offline"}}
+        with open(state, "w") as f:
+            json.dump(stored, f)
+        watch = make()
+        watch.spawn = lambda work: None
+        watch.tick(5000.0 + 10 * 3600, games=[])
+        self.assertIn("could not be compared (offline)", notes[-1][1])
+        del stored["noted"], stored["noted_at"]
+        for age, expected in ((pw.RECENT_TRY, True), (pw.RECENT_TRY + 1, False)):
+            with open(state, "w") as f:
+                json.dump(stored, f)
+            fresh = make()
+            fresh.spawn = lambda work: None
+            fresh.tick(5000.0 + age, games=[])
+            self.assertEqual(expected, bool(notes[-1][1]), age)
+
+    def test_the_policy_note_is_written_again_until_the_notes_file_takes_it(self):
+        make, _, _, _, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.2"], [("none", None)])
+        watch, written, refuse = pw.PolicyWatch(state_path=os.path.join(tempfile.mkdtemp(), "state.json")), [], [True]
+        saved = pw.subprocess.run
+        self.addCleanup(lambda: setattr(pw.subprocess, "run", saved))
+
+        class Done:
+            stdout, returncode = "RESULT: 2 setting(s) differ; run with --write while the game is closed to apply\n", 1
+        pw.subprocess.run = lambda cmd, **kw: Done
+        pw.set_attention = lambda source, note: False if refuse[0] and source == "RSR" else written.append((source, note))
+        watch.run()
+        watch.tick(1000.0, games=self.GAME)
+        self.assertEqual([], [w for w in written if w[0] == "RSR"])
+        refuse[0] = False
+        watch.tick(1004.0, games=self.GAME)
+        watch.tick(1008.0, games=self.GAME)
+        drift = [w for w in written if w[0] == "RSR"]
+        self.assertEqual(1, len(drift))
+        self.assertIn("2 Rotation Solver Reborn setting(s) differ from the policy at ", drift[0][1])
+
+    def test_notes_are_swapped_in_whole_and_the_other_sources_keep_theirs(self):
+        import attention
+        path = os.path.join(tempfile.mkdtemp(), "attention.txt")
+        self.assertTrue(attention.set_attention("Boot", "a boot wedged at 10:02", path))
+        self.assertTrue(attention.set_attention("RSRUpdate", "a review waits at 10:03", path))
+        with open(path) as f:
+            self.assertEqual("Boot: a boot wedged at 10:02\nRSRUpdate: a review waits at 10:03\n", f.read())
+        self.assertTrue(attention.set_attention("Boot", None, path))
+        self.assertEqual(["attention.txt"], os.listdir(os.path.dirname(path)))
+        self.assertTrue(attention.set_attention("RSRUpdate", None, path))
+        self.assertEqual([], os.listdir(os.path.dirname(path)))
+        with open(path, "w") as f:
+            f.write("Boot: kept\n")
+        self.assertFalse(attention.set_attention("Boot", "x", os.path.join(path, "under-a-file", "attention.txt")))
+        with open(path) as f:
+            self.assertEqual("Boot: kept\n", f.read())
+
+    def test_a_policy_file_without_a_usable_version_changes_nothing_and_becomes_a_fault_if_it_stays(self):
+        make, notes, asked, _, policy, state, said = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        watch = make()
+        watch.tick(1000.0, games=[])
+        with open(state) as f:
+            before = f.read()
+        for bad in ('{"judged_on": ""}', '{"judged_on": "7.5.8.x"}', "[]", "{half"):
+            with open(policy, "w") as f:
+                f.write(bad)
+            watch.tick(1004.0, games=[])
+            watch.tick(1004.0 + pw.POLICY_SETTLE - 1, games=[])
+        with open(state) as f:
+            self.assertEqual(before, f.read())
+        self.assertEqual((1, 1, 0), (len(notes), len(asked), sum("the check failed" in line for line in said)))
+        watch.tick(1004.0 + pw.POLICY_SETTLE, games=[])
+        watch.tick(1008.0 + pw.POLICY_SETTLE, games=[])
+        self.assertEqual(1, sum("the policy file cannot be used" in line for line in said))
+        watch.tick(1004.0 + pw.POLICY_SETTLE + pw.COMPARE_GRACE, games=[])
+        self.assertIn("keeps failing", make.checks[-1][1])
+        self.judge(policy, "7.5.8.2")
+        watch.tick(1008.0 + pw.POLICY_SETTLE + pw.COMPARE_GRACE, games=[])
+        self.assertEqual((("RSRCheck", None), 1, 1), (make.checks[-1], len(notes), len(asked)))
+        self.assertEqual(1, sum("works again" in line for line in said))
+
+    def test_a_verdict_stands_only_for_the_checker_that_gave_it(self):
+        first, second = (os.path.join(tempfile.mkdtemp(), "check.py") for _ in range(2))
+        for path, body in ((first, "a"), (second, "a longer one")):
+            with open(path, "w") as f:
+                f.write(body)
+        self.assertEqual(pw.lists_mark({}, checker=first), pw.lists_mark({"judged_on": "1"}, checker=first))
+        self.assertNotEqual(pw.lists_mark({}, checker=first), pw.lists_mark({}, checker=second))
+        self.assertNotEqual(pw.lists_mark({}, checker=first), pw.lists_mark({"enabled_actions": {"WAR": {}}}, checker=first))
+        self.assertEqual(12, len(pw.lists_mark({}, checker=os.path.join(tempfile.mkdtemp(), "none.py"))))
+
+    def test_a_log_or_a_notes_file_that_raises_cannot_take_the_loop_down(self):
+        make, notes, asked, _, _, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        watch, sound = make(), pw.update_note
+        self.addCleanup(lambda: setattr(pw, "update_note", sound))
+
+        def raising(*args):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        pw.log, pw.set_attention, pw.update_note = raising, raising, raising
+        watch.tick(1000.0, games=[])
+        watch.tick(1000.0 + pw.COMPARE_GRACE, games=[])
+        pw.update_note = sound
+        watch.tick(1000.0 + pw.COMPARE_GRACE + pw.COMPARE_RETRY, games=[])
+        self.assertEqual(1, len(asked))
+        self.assertIs(False, watch.shown)
+
+    def test_a_change_to_the_policys_action_lists_asks_for_the_comparison_again(self):
+        make, notes, asked, _, policy, _, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None), ("changed", "1 movement action change (X)")])
+        watch = make()
+        watch.tick(1000.0, games=[])
+        watch.tick(1004.0, games=[])
+        self.assertEqual(1, len(asked))
+        with open(policy, "w") as f:
+            json.dump({"judged_on": "7.5.8.2", "enabled_actions": {"WAR": {"7386": "Onslaught"}}}, f)
+        watch.tick(1008.0, games=[])
+        self.assertEqual(2, len(asked))
+        self.assertIn("to review: 1 movement action change (X)", notes[-1][1])
+        watch.tick(1012.0, games=[])
+        self.assertEqual(2, len(asked))
+
+    def test_a_thread_that_cannot_start_counts_as_a_failed_comparison_and_is_tried_again(self):
+        make, notes, asked, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        watch, sound = make(), None
+
+        def no_thread(work):
+            raise RuntimeError("can't start new thread")
+        sound, watch.spawn = watch.spawn, no_thread
+        watch.tick(1000.0, games=[])
+        with open(state) as f:
+            self.assertIn("the comparison could not start", json.load(f)["failure"]["why"])
+        watch.spawn = sound
+        watch.tick(1000.0 + pw.COMPARE_RETRY, games=[])
+        self.assertIn("to review: 1 setting added (X)", notes[-1][1])
+
+    def test_numbers_no_clock_can_show_and_verdicts_without_their_text_are_dropped_from_the_state_file(self):
+        make, notes, asked, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
+        with open(state, "w") as f:
+            f.write('{"judged_on": "7.5.8.2", "seen": {"7.5.8.3": NaN, "7.5.8.1": -Infinity, "7.5.8.0": true}, '
+                    '"verdict": {"newest": "7.5.8.3", "outcome": "changed", "detail": null}, "noted": "old", "noted_at": 1e400}')
+        watch = make()
+        watch.tick(5000.0, games=[])
+        self.assertEqual({"7.5.8.3": 5000.0}, watch.state["seen"])
+        self.assertEqual(1, len(asked))
+        self.assertIn("to review: 1 setting added (X) at ", notes[-1][1])
+        watch.state["noted_at"] = 1e300
+        watch.shown = False
+        watch.tick(5004.0, games=[])
+        self.assertIn("to review: 1 setting added (X) at ", notes[-1][1])
+
+    def test_a_comparison_that_raises_still_comes_back_as_a_failed_verdict(self):
+        make, notes, asked, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None)])
+        watch, tries = make(), []
+
+        def broken(judged, newest):
+            tries.append(1)
+            raise RuntimeError("boom")
+        watch.compare = broken
+        watch.tick(1000.0, games=[])
+        watch.tick(1004.0, games=[])
+        watch.tick(1000.0 + pw.COMPARE_RETRY, games=[])
+        self.assertEqual(2, len(tries))
+        with open(state) as f:
+            self.assertIn("the comparison raised RuntimeError('boom')", json.load(f)["failure"]["why"])
 
     def test_the_watch_checks_once_per_close_after_the_file_settled_and_once_per_launch(self):
         watch = pw.PolicyWatch()
         runs = []
         watch.run = lambda: runs.append(1)
+        watch.guarded_update = lambda now: None   # the version note has its own tests; this one must not reach the real files
         watch.tick(1000.0, games=[("pid", 0, 0, 0)])   # already running when the watcher starts: no launch seen
         watch.tick(1010.0, games=[])
         watch.tick(1010.0 + pw.POLICY_AFTER - 1, games=[])

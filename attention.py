@@ -24,8 +24,10 @@ def set_attention(source, note, path=ATTENTION):
         text = attention_lines(existing, source, note)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if text:
-            with open(path, "w") as f:
+            fresh = path + ".new"   # swapped in whole: a write cut short must not cost the other sources their notes
+            with open(fresh, "w") as f:
                 f.write(text)
+            os.replace(fresh, path)
         elif os.path.exists(path):
             os.remove(path)
         return True

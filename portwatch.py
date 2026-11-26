@@ -6,7 +6,7 @@ sweeps Browsingway renderers no live game accounts for, syncs the meter's settin
 and detects an IINACT parser stall from its network log. Ports are no longer arranged here: each
 window's Browsingway derives its port from its cache slot and IINACT in that window follows it.
 """
-import os, re, sys, json, time, base64, shutil, subprocess, datetime
+import os, re, sys, json, math, time, base64, shutil, hashlib, subprocess, datetime, threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from attention import set_attention, event_note  # noqa: E402
 
@@ -1369,12 +1369,25 @@ class InstallNudge:
 
 
 # Rotation Solver Reborn rewrites its settings file when a window closes, so the policy checker runs once per close
-# (nothing runs while a game is up). The version note (installed newer than the policy was judged on) is two file
-# reads, so it follows the files on every pass, game or no game.
+# (nothing runs while a game is up). The version note (installed newer than the policy was judged on) follows the two
+# files on every pass, game or no game; the checker compares each new pair of versions once. Releases come every few
+# days and most touch nothing the policy reads, so only a changed setting, rotation option or movement action is a note
+# at once; any other release waits REVIEW_AFTER for one review of everything since the judged version.
 RSR_CHECK = os.path.expanduser("~/.claude/skills/rsr-settings/rsr_check.py")
 RSR_POLICY = os.path.expanduser("~/.claude/skills/rsr-settings/policy.json")
 RSR_PLUGIN_DIR = os.path.join(BASE, "installedPlugins", "RotationSolver")
+RSR_UPDATE_STATE = os.path.join(BASE, "wedge-watch", "rsr-update-state.json")
 POLICY_AFTER = 20
+REVIEW_AFTER = 7 * 86400
+COMPARE_RETRY = 600     # a comparison that could not run is tried again this often
+COMPARE_GRACE = 3600    # and becomes a note of its own once it has failed for this long
+ABSENT_GRACE = 600      # an update can leave the plugin folder without a version for a moment; longer means uninstalled
+POLICY_SETTLE = 30      # a policy file caught half written reads fine a moment later; longer is a fault
+RECENT_TRY = 3 * COMPARE_RETRY   # how old the last failed comparison may be and still stand for "failing now"
+
+
+class PolicyUnusable(Exception):
+    """The policy file cannot be read or names no version; looking again costs one file read, so it is not paced."""
 
 
 def policy_note(report):
@@ -1397,28 +1410,101 @@ def version_key(version):
     return tuple(int(part) for part in version.split("."))
 
 
-def update_note(installed, judged_on):
-    """A note when the newest installed Rotation Solver Reborn is not the version the policy was judged on."""
+def newest_version(installed):
     versions = [v for v in installed if re.match(r"^\d+(\.\d+)+$", v)]
-    if not versions:
+    return max(versions, key=version_key) if versions else None
+
+
+def newer(version, than):
+    try:
+        return version_key(version) > version_key(than)
+    except ValueError:
+        return False
+
+
+def lists_mark(policy, checker=None):
+    """A mark of what a comparison's verdict depends on besides the two versions: the policy's action lists, which it
+    reads, and the checker itself, which may have learned to see more since."""
+    picked = {key: policy.get(key) for key in ("enabled_actions", "disabled_actions", "manual_actions", "all_jobs")}
+    try:
+        built = os.stat(checker or RSR_CHECK)
+        picked["checker"] = [built.st_mtime_ns, built.st_size]
+    except OSError:
+        picked["checker"] = None
+    return hashlib.sha1(json.dumps(picked, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def a_time(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def clock(stamp, fallback=None):
+    """The time as a datetime; `fallback` when the number is not one a clock can show."""
+    try:
+        return datetime.datetime.fromtimestamp(stamp)
+    except (OverflowError, OSError, ValueError, TypeError):
+        return fallback
+
+
+def compared(report, code):
+    """('none' | 'changed' | 'failed', detail) from the checker's release comparison; its verdict line and its exit code
+    have to agree, or the comparison counts as failed."""
+    verdicts = [l[len("CHANGES: "):].strip() for l in report.splitlines() if l.startswith("CHANGES: ")]
+    if not verdicts:
+        return "failed", "the checker gave no verdict"
+    verdict = verdicts[-1]
+    failed = re.fullmatch(r"not compared \((.*)\)", verdict)
+    if failed or code == 2:
+        return "failed", failed.group(1) if failed else verdict
+    if verdict == "none" and code == 0:
+        return "none", None
+    if verdict != "none" and code == 1:
+        return "changed", verdict
+    return "failed", f"the checker said {verdict!r} with exit code {code}"
+
+
+def update_note(newest, judged_on, outcome, detail, waited, failing, why):
+    """What the player is told about an installed Rotation Solver Reborn the policy was not judged on, or None. `outcome`
+    and `detail` are the last comparison that worked for this judged version, `failing` how long the newest one has
+    failed. A changed setting, rotation option or movement action is a note at once and stays one while a newer release
+    cannot be compared; anything else is a note after REVIEW_AFTER, and a comparison failing for COMPARE_GRACE is one too."""
+    if not newest or newest == judged_on:
         return None
-    newest = max(versions, key=version_key)
-    if newest == judged_on:
-        return None
-    return f"Rotation Solver Reborn {newest} is installed but the policy was judged on {judged_on}; its new options need a review"
+    lead = f"Rotation Solver Reborn {newest} is installed but the policy was judged on {judged_on}"
+    stuck = failing >= COMPARE_GRACE
+    if outcome == "changed":
+        return f"{lead}; to review: {detail}" + (f"; the newest release could not be compared ({why})" if stuck else "")
+    if stuck:
+        return f"{lead}; the two could not be compared ({why}), so it needs a review"
+    if waited >= REVIEW_AFTER:
+        return f"{lead}; the review of its changes has waited {REVIEW_AFTER // 86400} days"
+    return None
 
 
 class PolicyWatch:
     """Once after each close (the file is fresh and a fix may be written) and once at each launch (the user usually
     shuts the Mac down right after closing, so the close-time check may never run; the note then waits at login)."""
-    def __init__(self):
+    def __init__(self, state_path=RSR_UPDATE_STATE):
         self.gone_at = None
         self.checked = False
         self.was_running = None
-        self.update_seen = None
+        self.state_path = state_path
+        self.state = None        # read once, then kept here: a file that cannot be written must not restart the wait
+        self.shown = False       # not yet written this run: the first pass sets or clears the note whatever it finds
+        self.comparing = None    # the (judged, newest, mark) a comparison is running for
+        self.result = None       # (that key, verdict) left by the comparison's thread
+        self.absent_since = None
+        self.unread_since = None
+        self.fault = None        # {"since", "retry", "noted"} while the version check itself keeps raising
+        self.fault_cleared = False
+        self.save_error = None
+        self.tell_errors = {}
+        self.drift_unwritten = None   # (the policy note,) when the notes file refused it
 
     def tick(self, now, games):
-        self.judge_update()
+        self.guarded_update(now)
+        if self.drift_unwritten is not None and self.tell("RSR", self.drift_unwritten[0]):
+            self.drift_unwritten = None
         running = bool(games)
         if running and self.was_running is False:
             self.run()
@@ -1434,31 +1520,214 @@ class PolicyWatch:
         self.checked = True
         self.run()
 
+    def say(self, message):
+        try:
+            log(message)
+        except Exception:
+            pass
+
+    def tell(self, source, note):
+        """Write or clear a note for the player. False when it could not be written, which is logged once; the caller
+        keeps what it meant to show and tries again on its next pass."""
+        try:
+            problem = None if set_attention(source, note) is not False else "the notes file could not be written"
+        except Exception as ex:
+            problem = repr(ex)
+        if problem != self.tell_errors.get(source):
+            self.tell_errors[source] = problem
+            if problem:
+                self.say(f"RSR update: the {source} note could not be written ({problem}); it will be tried again")
+        return problem is None
+
+    def guarded_update(self, now):
+        """The loop runs every other watch too, so a fault in the version check is survived: logged once, tried again at
+        the comparison's pace, and told to the player under its own name if it lasts, leaving the review note alone."""
+        if self.fault is not None:
+            self.fault["retry"] = min(self.fault["retry"], now + COMPARE_RETRY)   # a clock set back must not postpone the next try
+            if now < self.fault["retry"]:
+                return
+        try:
+            self.judge_update(now)
+        except Exception as ex:
+            if self.fault is None:
+                self.fault = {"since": now, "noted": False}
+                self.say(f"RSR update: the check failed ({ex!r}); it is tried again every {COMPARE_RETRY // 60} minutes")
+            self.fault["since"] = min(self.fault["since"], now)
+            self.fault["retry"] = now if isinstance(ex, PolicyUnusable) else now + COMPARE_RETRY
+            if not self.fault["noted"] and now - self.fault["since"] >= COMPARE_GRACE:
+                self.fault["noted"] = self.tell("RSRCheck", event_note(f"the check for Rotation Solver Reborn updates keeps failing ({ex!r})"))
+            return
+        if self.fault is not None:
+            self.say("RSR update: the check works again")
+            self.fault_cleared = self.fault_cleared and not self.fault["noted"]
+        self.fault = None
+        if not self.fault_cleared:
+            self.fault_cleared = self.tell("RSRCheck", None)
+
     def run(self):
         try:
-            report = subprocess.run([sys.executable, RSR_CHECK], capture_output=True, text=True, timeout=120).stdout
-        except (OSError, subprocess.SubprocessError) as ex:
+            report = subprocess.run([sys.executable, RSR_CHECK], capture_output=True, text=True, errors="replace", timeout=120).stdout
+        except Exception as ex:   # whatever the run throws, the loop goes on
             report = f"RESULT: the checker could not run ({ex})"
         note = policy_note(report)
-        log("RSR policy: " + (note or "matches"))
+        self.say("RSR policy: " + (note or "matches"))
         for line in report.splitlines():
             if line.startswith("DEFAULTS: not audited"):
-                log("RSR defaults: " + line[len("DEFAULTS: "):])
-        set_attention("RSR", event_note(note) if note else None)
+                self.say("RSR defaults: " + line[len("DEFAULTS: "):])
+        payload = event_note(note) if note else None
+        self.drift_unwritten = None if self.tell("RSR", payload) else (payload,)
 
-    def judge_update(self):
-        """The version note is set or cleared as soon as the policy file or the plugin folder changes."""
+    def compare(self, judged, newest):
+        try:
+            done = subprocess.run([sys.executable, RSR_CHECK, "--release-changes", judged, newest], capture_output=True, text=True, errors="replace", timeout=180)
+        except Exception as ex:   # runs on its own thread: every failure has to come back as a verdict
+            return "failed", f"the checker could not run ({ex!r})"
+        return compared(done.stdout, done.returncode)
+
+    def spawn(self, work):
+        threading.Thread(target=work, daemon=True).start()
+
+    def start_compare(self, judged, newest, mark):
+        """Off the loop: the comparison may download a release's source, and the other watches must keep their pace."""
+        key = (judged, newest, mark)
+        self.comparing = key
+
+        def work():
+            try:
+                verdict = self.compare(judged, newest)
+            except Exception as ex:   # a result has to come back, or no comparison would ever start again
+                verdict = ("failed", f"the comparison raised {ex!r}")
+            self.result = (key, verdict)
+        try:
+            self.spawn(work)
+        except Exception as ex:
+            self.result = (key, ("failed", f"the comparison could not start ({ex!r})"))
+
+    def load_state(self):
+        """The state file as far as it is well formed; anything else is dropped rather than trusted."""
+        try:
+            with open(self.state_path) as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(state, dict) or not isinstance(state.get("judged_on"), str):
+            return {}
+        seen, verdict, failure = state.get("seen"), state.get("verdict"), state.get("failure")
+        clean = {"judged_on": state["judged_on"], "seen": {v: at for v, at in seen.items() if a_time(at)} if isinstance(seen, dict) else {}}
+        if isinstance(verdict, dict) and isinstance(verdict.get("newest"), str) and (
+                (verdict.get("outcome") == "changed" and isinstance(verdict.get("detail"), str)) or verdict.get("outcome") == "none"):
+            clean["verdict"] = {"newest": verdict["newest"], "lists": str(verdict.get("lists", "")), "outcome": verdict["outcome"],
+                                "detail": verdict["detail"] if verdict["outcome"] == "changed" else None}
+        if isinstance(failure, dict) and isinstance(failure.get("newest"), str) and a_time(failure.get("since")) and a_time(failure.get("at")):
+            clean["failure"] = {"newest": failure["newest"], "lists": str(failure.get("lists", "")), "since": failure["since"], "at": failure["at"],
+                                "why": str(failure.get("why")), "told": failure.get("told") is True or "could not be compared" in str(state.get("noted"))}
+        if isinstance(state.get("noted"), str) and a_time(state.get("noted_at")):
+            clean["noted"], clean["noted_at"] = state["noted"], state["noted_at"]
+        return clean
+
+    def commit(self, state):
+        self.state = json.loads(json.dumps(state))
+        try:
+            if self.state:
+                fresh = os.path.join(os.path.dirname(self.state_path), "." + os.path.basename(self.state_path))
+                with open(fresh, "w") as f:
+                    json.dump(self.state, f)
+                os.replace(fresh, self.state_path)
+            elif os.path.exists(self.state_path):
+                os.remove(self.state_path)
+            self.save_error = None
+        except OSError as ex:
+            if repr(ex) != self.save_error:
+                self.save_error = repr(ex)
+                self.say(f"RSR update: the state file could not be written ({ex}); the wait is kept in memory until the watcher restarts")
+
+    def take(self, state, key, now):
+        """Move a finished comparison into the state and keep it at once, so nothing that goes wrong later in the pass
+        can lose it and cost another comparison. A verdict for an earlier release under the same judged version and mark
+        is kept too, since the newer release may not compare; any other stale result is dropped."""
+        if self.result is None:
+            return
+        found, (outcome, detail) = self.result
+        self.result = self.comparing = None
+        judged, newest, mark = key
+        if (found[0], found[2]) != (judged, mark) or (found != key and outcome == "failed"):
+            return
+        if outcome == "failed":
+            earlier = state.get("failure") or {}
+            state["failure"] = {"newest": newest, "lists": mark, "since": earlier.get("since", now), "at": now, "why": detail, "told": earlier.get("told", False)}
+        else:
+            state["verdict"] = {"newest": found[1], "lists": mark, "outcome": outcome, "detail": detail}
+            state.pop("failure", None)
+        self.commit(state)
+        due = clock(min(state["seen"].values()) + REVIEW_AFTER)
+        self.say(f"RSR update {judged} -> {found[1]}: " + {"changed": f"to review at once: {detail}", "failed": f"not compared ({detail})",
+                                                        "none": f"nothing to review at once; the review is due {due:%Y-%m-%d %H:%M}" if due else "nothing to review at once"}[outcome])
+
+    def judge_update(self, now):
+        """The version note follows the policy file and the plugin folder on every pass. The state keeps when each
+        unreviewed version was first seen, what the last comparison said and since when comparing has failed, so a
+        restart of the watcher or of the Mac neither restarts a wait nor repeats a comparison."""
         try:
             with open(RSR_POLICY) as f:
-                judged = json.load(f).get("judged_on", "")
-            installed = tuple(sorted(os.listdir(RSR_PLUGIN_DIR)))
-        except (OSError, ValueError):
+                policy = json.load(f)
+            judged = policy.get("judged_on")
+            if not isinstance(judged, str) or not re.fullmatch(r"\d+(\.\d+)+", judged):
+                raise ValueError(f"its judged_on is {judged!r}")
+            mark = lists_mark(policy)
+        except (OSError, ValueError, AttributeError, TypeError) as ex:
+            self.unread_since = now if self.unread_since is None else min(self.unread_since, now)
+            if now - self.unread_since >= POLICY_SETTLE:
+                raise PolicyUnusable(f"the policy file cannot be used ({ex})")
             return
-        if (judged, installed) == self.update_seen:
-            return
-        self.update_seen = (judged, installed)
-        upgrade = update_note(installed, judged)
-        set_attention("RSRUpdate", event_note(upgrade) if upgrade else None)
+        self.unread_since = None
+        try:
+            newest = newest_version(os.listdir(RSR_PLUGIN_DIR))
+        except OSError:
+            newest = None
+        if newest is None:
+            self.absent_since = now if self.absent_since is None else min(self.absent_since, now)
+            if now - self.absent_since < ABSENT_GRACE:
+                return
+        else:
+            self.absent_since = None
+        if self.state is None:
+            self.state = self.load_state()
+        state, note = json.loads(json.dumps(self.state)), None
+        if newest is None or newest == judged:
+            state = {}
+        else:
+            if state.get("judged_on") != judged:
+                state = {"judged_on": judged, "seen": {v: at for v, at in state.get("seen", {}).items() if newer(v, judged)}}
+            seen = state.setdefault("seen", {})
+            seen.setdefault(newest, now)
+            for version in seen:
+                seen[version] = min(seen[version], now)   # times from a clock that ran ahead must not hold anything up
+            if state.get("failure"):
+                state["failure"]["since"], state["failure"]["at"] = min(state["failure"]["since"], now), min(state["failure"]["at"], now)
+            key = (judged, newest, mark)
+            self.take(state, key, now)
+            verdict, failure = state.get("verdict") or {}, state.get("failure")
+            have = (verdict.get("newest"), verdict.get("lists")) == (newest, mark)
+            tried = failure is not None and (failure["newest"], failure["lists"]) == (newest, mark)
+            if not have and self.comparing is None and (not tried or now - failure["at"] >= COMPARE_RETRY):
+                self.start_compare(*key)
+                self.take(state, key, now)
+            verdict, failure = state.get("verdict") or {}, state.get("failure")
+            # after a night off, a failure counts again only once a try of this run has failed too, unless the player was already told
+            stuck = bool(failure) and now - failure["since"] >= COMPARE_GRACE and (failure["told"] or now - failure["at"] <= RECENT_TRY)
+            note = update_note(newest, judged, verdict.get("outcome"), verdict.get("detail"), now - min(seen.values()),
+                               now - failure["since"] if stuck else 0, failure["why"] if failure else None)
+            if note != state.get("noted"):
+                state["noted"], state["noted_at"] = note, now
+        if state != self.state:
+            self.commit(state)
+        if note != self.shown and self.tell("RSRUpdate", event_note(note, when=clock(min(state.get("noted_at", now), now), None)) if note else None):
+            self.shown = note
+            self.say("RSR update: " + (note if note else "no review is waiting"))
+        failure = self.state.get("failure")
+        if note and self.shown == note and failure and not failure["told"] and "could not be compared" in note:
+            failure["told"] = True
+            self.commit(self.state)
 
 
 # per-window memory breakdown, once a minute while a game runs; the 2026-09-30 freezes left no such data
