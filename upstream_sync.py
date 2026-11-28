@@ -205,6 +205,11 @@ def clone_is_clean(status_short, unpushed):
     return status_short.strip() == "" and unpushed == 0
 
 
+def waiting_build_present(dest, manifest):
+    """A build waits for the game to close in a temp folder, which the system clears after a few days or a restart."""
+    return os.path.isfile(os.path.join(dest, manifest))
+
+
 # --- github --------------------------------------------------------------------------------------
 
 def upstream_head(plugin):
@@ -871,6 +876,11 @@ def build_and_queue(plugin, st, head):
 
 def finish_install(plugin, st, pending, while_running=False):
     name = plugin["name"]
+    if not waiting_build_present(pending["dest"], plugin["manifest"]):
+        # installing from an emptied folder would record a build that never arrived
+        st.pop("pending_install", None)
+        log(f"{name}: the waiting build {pending['sha'][:7]} is gone from {pending['dest']}; the next tick builds it again")
+        return
     running = game_running()
     if running and not while_running:
         log(f"{name}: build {pending['sha'][:7]} ready; waiting for the game to close before installing")

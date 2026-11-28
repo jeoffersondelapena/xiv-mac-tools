@@ -79,6 +79,27 @@ class Artifacts(unittest.TestCase):
         self.assertEqual(["gone.dll"], us.verify_hashes(sums, lambda name: None))
 
 
+class WaitingBuild(unittest.TestCase):
+    def test_a_build_whose_folder_was_cleared_is_not_installed(self):
+        with tempfile.TemporaryDirectory() as dest:
+            self.assertFalse(us.waiting_build_present(dest, "Plugin.json"))
+            open(os.path.join(dest, "Plugin.json"), "w").close()
+            self.assertTrue(us.waiting_build_present(dest, "Plugin.json"))
+        self.assertFalse(us.waiting_build_present(dest, "Plugin.json"))
+
+    def test_a_cleared_build_is_dropped_so_the_next_tick_builds_again(self):
+        logged = []
+        log, us.log = us.log, logged.append
+        try:
+            st = {"pending_install": {"dest": "/nonexistent/build", "upstream": "u" * 40, "sha": "s" * 40}, "installed_sha": "old"}
+            us.finish_install({"name": "P", "manifest": "P.json", "install_dir": "/nonexistent/install"}, st, st["pending_install"])
+        finally:
+            us.log = log
+        self.assertNotIn("pending_install", st)
+        self.assertEqual("old", st["installed_sha"])
+        self.assertEqual(1, len(logged))
+
+
 class Compatibility(unittest.TestCase):
     def test_same_api_level_installs(self):
         self.assertTrue(us.api_level_compatible(15, 15))
