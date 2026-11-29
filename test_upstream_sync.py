@@ -50,7 +50,7 @@ class WhenToSync(unittest.TestCase):
         self.assertTrue(us.needs_sync(state, "bbb", local_api_level=16))
 
 
-class AttentionNotes(unittest.TestCase):
+class AttentionLines(unittest.TestCase):
     def test_each_plugin_keeps_one_line(self):
         text = us.attention_lines("", "IINACT", "needs a hand")
         text = us.attention_lines(text, "Browsingway", "build waiting")
@@ -77,6 +77,15 @@ class Artifacts(unittest.TestCase):
     def test_a_missing_file_is_a_mismatch(self):
         sums = f"{hashlib.sha256(b'x').hexdigest()}  ./gone.dll\n"
         self.assertEqual(["gone.dll"], us.verify_hashes(sums, lambda name: None))
+
+
+class FailureNote(unittest.TestCase):
+    def test_a_checked_build_ends_the_failure_before_it(self):
+        st = {"failed_upstream": "u", "failed_branch": "b", "note": "upstream sync needs a hand (workflow run 1 failure)",
+              "installed_sha": "old"}
+        self.assertTrue(us.failure_over(st))
+        self.assertEqual({"installed_sha": "old"}, st)
+        self.assertFalse(us.failure_over(st))
 
 
 class WaitingBuild(unittest.TestCase):
@@ -474,10 +483,6 @@ class GearPlan(unittest.TestCase):
         self.assertEqual([("Gear plan", None)], self.calls)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=1)
-
-
 class GearSkill(unittest.TestCase):
     """The notes name the jobs whose gear skill run is due, and xivgear's own sim changes count as a trigger."""
 
@@ -610,3 +615,6 @@ class GameDetection(unittest.TestCase):
     def test_the_crash_handler_and_a_shell_naming_the_exe_are_not(self):
         self.assertFalse(us.game_in_listing(self.HANDLER + "\n" + self.SHELL))
 
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

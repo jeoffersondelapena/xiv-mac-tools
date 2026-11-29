@@ -810,6 +810,14 @@ def end_hold(st):
     st.pop("failed_branch", None)
 
 
+def failure_over(st):
+    """A build that passed its checks ends the failure before it; returns whether a note stood.
+    Without this a sync fixed by hand kept asking for a hand in-game until the game closed and the build installed."""
+    for key in ("failed_upstream", "failed_branch", "failed_api_level"):
+        st.pop(key, None)
+    return st.pop("note", None) is not None
+
+
 def reassert_notes(state):
     """Every note still standing, as (source, note); called each tick before the chores."""
     notes = [(name, st["note"]) for name, st in state.items() if isinstance(st, dict) and st.get("note")]
@@ -871,6 +879,9 @@ def build_and_queue(plugin, st, head):
         remember_note(st, name, f"an upstream build for Dalamud API {level} is waiting; this Mac runs API {local}")
         return
     st["pending_install"] = {"dest": dest, "upstream": head, "sha": open(os.path.join(dest, "COMMIT")).read().strip()}
+    if failure_over(st):
+        set_attention(name, None)
+        log(f"{name}: the earlier failure is over; its note is cleared")
     return finish_install(plugin, st, st["pending_install"])
 
 
