@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the upstream sync decisions. Run: python3 -m unittest test_upstream_sync"""
 import json
-import datetime, hashlib, importlib.util, os, tempfile, unittest
+import contextlib, datetime, errno, fcntl, hashlib, importlib.util, io, os, tempfile, time, unittest
 
 spec = importlib.util.spec_from_file_location("us", os.path.join(os.path.dirname(os.path.abspath(__file__)), "upstream_sync.py"))
 us = importlib.util.module_from_spec(spec)
@@ -107,6 +107,652 @@ class WaitingBuild(unittest.TestCase):
         self.assertNotIn("pending_install", st)
         self.assertEqual("old", st["installed_sha"])
         self.assertEqual(1, len(logged))
+
+
+@contextlib.contextmanager
+def patched(**replacements):
+    """Module names swapped for the length of a test."""
+    saved = {name: getattr(us, name) for name in replacements}
+    try:
+        for name, value in replacements.items():
+            setattr(us, name, value)
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(us, name, value)
+
+
+class Queue(unittest.TestCase):
+    def test_the_queue_is_beside_the_watchers_files_and_outside_the_system_temp_folder(self):
+        self.assertEqual(us.WATCH_DIR, os.path.dirname(us.PENDING))
+        for temp in {tempfile.gettempdir(), os.path.realpath(tempfile.gettempdir())}:
+            for spelled in (us.PENDING, os.path.realpath(us.PENDING)):
+                self.assertNotEqual(temp, os.path.commonpath([temp, spelled]))
+
+    def test_a_download_goes_to_the_queue_unless_told_otherwise(self):
+        with tempfile.TemporaryDirectory() as root, patched(PENDING=root):
+            self.assertEqual(os.path.join(root, "P"), os.path.dirname(us.queue_folder("P")))
+
+    def test_each_download_gets_a_folder_of_its_own_under_the_plugins_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            first, second = us.queue_folder("P", root), us.queue_folder("P", root)
+            self.assertNotEqual(first, second)
+            self.assertEqual(os.path.join(root, "P"), os.path.dirname(first))
+            self.assertTrue(os.path.isdir(first) and os.path.isdir(second))
+
+
+class Sweep(unittest.TestCase):
+    now = 1_800_000_000
+
+    def test_only_a_folder_no_waiting_build_names_and_long_unchanged_is_stale(self):
+        old, young = self.now - us.QUEUE_REST - 1, self.now - us.QUEUE_REST + 1
+        folders = [("/q/P/unnamed-old", old), ("/q/P/named-old", old), ("/q/P/unnamed-young", young)]
+        self.assertEqual(["/q/P/unnamed-old"], us.stale_queue(folders, ["/q/P/named-old"], self.now))
+        self.assertEqual([], us.stale_queue(folders, ["/q/P/named-old", "/q/P/../P/unnamed-old"], self.now))
+        self.assertEqual([], us.stale_queue([], [], self.now))
+
+    def test_a_sweep_removes_the_stale_folders_and_leaves_a_waiting_build_and_a_fresh_download(self):
+        with tempfile.TemporaryDirectory() as root:
+            stale, waiting, fresh = us.queue_folder("P", root), us.queue_folder("P", root), us.queue_folder("Q", root)
+            for path in (stale, waiting):
+                os.utime(path, (self.now - us.QUEUE_REST - 60,) * 2)
+            os.utime(fresh, (self.now - 60,) * 2)
+            state = {"P": {"pending_install": {"dest": waiting, "upstream": "u", "sha": "s"}}, "Q": {}, "codex_refreshed": "2026-11-29"}
+            self.assertEqual(([stale], []), us.sweep_queue(state, self.now, root))
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.isdir(waiting) and os.path.isdir(fresh))
+            self.assertEqual(([], []), us.sweep_queue(state, self.now, os.path.join(root, "no such folder")))
+
+    def test_a_folder_that_could_not_be_removed_is_not_reported_as_removed(self):
+        with tempfile.TemporaryDirectory() as root:
+            stale = us.queue_folder("P", root)
+            os.utime(stale, (self.now - us.QUEUE_REST - 60,) * 2)
+
+            class Stuck:
+                rmtree = staticmethod(lambda path, ignore_errors=False: None)
+            with patched(shutil=Stuck):
+                self.assertEqual(([], [stale]), us.sweep_queue({"P": {}}, self.now, root))
+
+    def test_a_waiting_build_outside_the_queue_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as elsewhere:
+            os.utime(elsewhere, (self.now - us.QUEUE_REST - 60,) * 2)
+            state = {"P": {"pending_install": {"dest": elsewhere, "upstream": "u", "sha": "s"}}}
+            self.assertEqual(([], []), us.sweep_queue(state, self.now, root))
+            self.assertTrue(os.path.isdir(elsewhere))
+
+    def test_a_stray_file_in_the_queue_is_not_a_queued_download(self):
+        with tempfile.TemporaryDirectory() as root:
+            queued = us.queue_folder("P", root)
+            for stray in (os.path.join(root, ".DS_Store"), os.path.join(root, "P", ".DS_Store")):
+                open(stray, "w").close()
+            self.assertEqual([queued], [path for path, _ in us.queued_folders(root)])
+
+
+class BuildAndQueue(unittest.TestCase):
+    plugin = {"name": "P", "manifest": "P.json", "fork": "someone/P", "branch": "patches"}
+
+    @staticmethod
+    def build(level=15, commit="c" * 40):
+        def write(dest):
+            with open(os.path.join(dest, "P.json"), "w") as f:
+                json.dump({"DalamudApiLevel": level}, f)
+            open(os.path.join(dest, "SHA256SUMS"), "w").close()
+            if commit is not None:
+                with open(os.path.join(dest, "COMMIT"), "w") as f:
+                    f.write(commit + "\n")
+        return write
+
+    def queue(self, root, download, bad=()):
+        """What a build left behind: (state, builds handed on for install, the error raised, the queue's folders)."""
+        st, placed, error = {}, [], None
+        with patched(PENDING=root, dispatch_and_wait=lambda plugin: ("success", 7),
+                     download_artifact=lambda plugin, run_id, dest: download(dest),
+                     verify_hashes=lambda sums, read: list(bad), local_api_level=lambda: 15, branch_head=lambda plugin: "b" * 40,
+                     log=lambda line: None, notify=lambda *a: None, set_attention=lambda *a: None,
+                     finish_install=lambda plugin, st, pending: placed.append(dict(pending))):
+            try:
+                us.build_and_queue(self.plugin, st, "u" * 40)
+            except Exception as ex:
+                error = ex
+        return st, placed, error, [path for path, _ in us.queued_folders(root)]
+
+    def test_a_checked_build_is_queued_in_the_queue_and_handed_on(self):
+        with tempfile.TemporaryDirectory() as root:
+            st, placed, error, folders = self.queue(root, self.build())
+            self.assertIsNone(error)
+            dest = st["pending_install"]["dest"]
+            self.assertEqual({"dest": dest, "upstream": "u" * 40, "sha": "c" * 40}, st["pending_install"])
+            self.assertEqual(os.path.join(root, "P"), os.path.dirname(dest))
+            self.assertEqual([dest], folders)
+            self.assertEqual([st["pending_install"]], placed)
+
+    def test_a_build_that_fails_its_hash_list_is_removed_and_noted(self):
+        with tempfile.TemporaryDirectory() as root:
+            st, placed, error, folders = self.queue(root, self.build(), bad=["P.dll"])
+            self.assertEqual((None, [], []), (error, placed, folders))
+            self.assertNotIn("pending_install", st)
+            self.assertEqual("u" * 40, st["failed_upstream"])
+            self.assertIn("hash check", st["note"])
+
+    def test_a_build_for_another_api_level_is_removed_and_noted(self):
+        with tempfile.TemporaryDirectory() as root:
+            st, placed, error, folders = self.queue(root, self.build(level=14))
+            self.assertEqual((None, [], []), (error, placed, folders))
+            self.assertNotIn("pending_install", st)
+            self.assertEqual(15, st["failed_api_level"])
+
+    def test_a_download_that_fails_leaves_nothing_in_the_queue(self):
+        def broken(dest):
+            open(os.path.join(dest, "half.dll"), "w").close()
+            raise RuntimeError("gh run download: connection reset")
+        with tempfile.TemporaryDirectory() as root:
+            st, placed, error, folders = self.queue(root, broken)
+            self.assertIsInstance(error, RuntimeError)
+            self.assertEqual(({}, [], []), (st, placed, folders))
+
+    def test_a_build_without_its_commit_file_leaves_nothing_in_the_queue(self):
+        with tempfile.TemporaryDirectory() as root:
+            st, placed, error, folders = self.queue(root, self.build(commit=None))
+            self.assertIsInstance(error, OSError)
+            self.assertEqual(({}, [], []), (st, placed, folders))
+
+    def test_a_manifest_that_cannot_be_read_names_no_level(self):
+        with tempfile.TemporaryDirectory() as dest:
+            for content in ("[]", '{"DalamudApiLevel": null}', "{}", "not json"):
+                with open(os.path.join(dest, "P.json"), "w") as f:
+                    f.write(content)
+                self.assertIsNone(us.artifact_api_level(dest, "P.json"), content)
+
+    def test_a_byte_order_mark_does_not_hide_the_level(self):
+        with tempfile.TemporaryDirectory() as dest:
+            with open(os.path.join(dest, "P.json"), "wb") as f:
+                f.write(b"\xef\xbb\xbf" + json.dumps({"DalamudApiLevel": 15}).encode())
+            self.assertEqual(15, us.artifact_api_level(dest, "P.json"))
+
+    def test_a_build_whose_manifest_names_no_level_is_removed_and_noted(self):
+        with tempfile.TemporaryDirectory() as root:
+            st, placed, error, folders = self.queue(root, self.build(level=None))
+            self.assertEqual((None, [], []), (error, placed, folders))
+            self.assertNotIn("pending_install", st)
+            self.assertEqual("u" * 40, st["failed_upstream"])
+            self.assertIn("names no Dalamud API level", st["note"])
+
+
+class FinishInstall(unittest.TestCase):
+    plugin = {"name": "P", "manifest": "P.json", "install_dir": "/nonexistent/install"}
+
+    def finish(self, dest, running, while_running=False, clone=lambda plugin, sha: "clone synced"):
+        open(os.path.join(dest, "P.json"), "w").close()
+        st = {"pending_install": {"dest": dest, "upstream": "u" * 40, "sha": "s" * 40}, "installed_sha": "old"}
+        installed, logged = [], []
+        with patched(game_running=lambda: running, install=lambda plugin, dest: installed.append(dest), sync_clone=clone,
+                     log=logged.append, notify=lambda *a: None, set_attention=lambda *a: None):
+            us.finish_install(self.plugin, st, st["pending_install"], while_running=while_running)
+        return st, installed, logged
+
+    def test_a_build_is_placed_and_recorded_while_the_game_is_closed(self):
+        with tempfile.TemporaryDirectory() as dest:
+            st, installed, logged = self.finish(dest, running=False)
+            self.assertEqual([dest], installed)
+            self.assertEqual(("s" * 40, "u" * 40), (st["installed_sha"], st["synced_upstream"]))
+            self.assertNotIn("pending_install", st)
+            self.assertIn("loads at the next launch; clone synced", logged[0])
+
+    def test_a_placed_build_is_recorded_even_when_the_clone_cannot_be_synced(self):
+        def offline(plugin, sha):
+            raise RuntimeError("git fetch fork patches: no answer within 600 s")
+        with tempfile.TemporaryDirectory() as dest:
+            st, installed, logged = self.finish(dest, running=False, clone=offline)
+            self.assertEqual([dest], installed)
+            self.assertEqual("s" * 40, st["installed_sha"])
+            self.assertNotIn("pending_install", st)
+            self.assertIn("clone not synced: RuntimeError: git fetch fork patches: no answer", logged[0])
+
+    def test_a_removal_cut_short_leaves_nothing_that_passes_for_a_waiting_build(self):
+        with tempfile.TemporaryDirectory() as root:
+            dest = os.path.join(root, "build")
+            os.mkdir(dest)
+            for name in ("P.json", "P.dll"):
+                open(os.path.join(dest, name), "w").close()
+
+            class Cut:
+                rmtree = staticmethod(lambda path, ignore_errors=False: None)
+            with patched(shutil=Cut):
+                us.remove_placed(dest, "P.json")
+            self.assertEqual(["P.dll"], os.listdir(dest))
+            self.assertFalse(us.waiting_build_present(dest, "P.json"))
+
+    def test_a_placed_builds_folder_is_gone_so_an_older_copy_of_the_state_cannot_place_it_again(self):
+        with tempfile.TemporaryDirectory() as root:
+            dest = os.path.join(root, "build")
+            os.mkdir(dest)
+            st, installed, logged = self.finish(dest, running=False)
+            self.assertEqual([dest], installed)
+            self.assertFalse(os.path.exists(dest))
+            stale = {"pending_install": {"dest": dest, "upstream": "u" * 40, "sha": "s" * 40}, "installed_sha": "old"}
+            again, logged = [], []
+            with patched(game_running=lambda: False, install=lambda plugin, dest: again.append(dest), log=logged.append):
+                us.finish_install(self.plugin, stale, stale["pending_install"])
+            self.assertEqual([], again)
+            self.assertNotIn("pending_install", stale)
+            self.assertIn("is gone from", logged[0])
+
+    def test_a_build_waits_while_the_game_runs_unless_it_is_placed_by_hand(self):
+        with tempfile.TemporaryDirectory() as dest:
+            st, installed, logged = self.finish(dest, running=True)
+            self.assertEqual([], installed)
+            self.assertEqual("old", st["installed_sha"])
+            self.assertIn("pending_install", st)
+            self.assertIn("waiting for the game to close", logged[0])
+            self.assertTrue(os.path.isfile(os.path.join(dest, "P.json")))
+            st, installed, logged = self.finish(dest, running=True, while_running=True)
+            self.assertEqual([dest], installed)
+            self.assertIn("while the game runs", logged[0])
+
+
+class PlaceWaiting(unittest.TestCase):
+    plugin = {"name": "P", "manifest": "P.json", "install_dir": "/nonexistent/install"}
+    pending = {"dest": "/nonexistent/build", "upstream": "u" * 40, "sha": "s" * 40}
+
+    def placed(self, state, running):
+        calls = []
+        with patched(finish_install=lambda plugin, st, pending: calls.append((plugin["name"], st, pending)),
+                     game_running=lambda: running):
+            us.place_waiting(self.plugin, state)
+        return calls
+
+    def test_a_waiting_build_is_placed_while_the_game_is_closed(self):
+        st = {"pending_install": self.pending}
+        self.assertEqual([("P", st, self.pending)], self.placed({"P": st}, running=False))
+
+    def test_nothing_is_placed_while_the_game_runs_or_a_hold_stands_or_nothing_waits(self):
+        self.assertEqual([], self.placed({"P": {"pending_install": self.pending}}, running=True))
+        self.assertEqual([], self.placed({"P": {"pending_install": self.pending, "hold": {"until": "2026-12-31T00:00:00"}}}, running=False))
+        self.assertEqual([], self.placed({"P": {}}, running=False))
+        self.assertEqual([], self.placed({}, running=False))
+
+    def test_one_build_that_fails_leaves_the_others_alone_and_each_is_saved(self):
+        plugins = [{"name": name} for name in ("A", "B", "C")]
+        state = {"A": {"pending_install": self.pending}, "B": {}, "C": {"pending_install": self.pending}}
+        tried, saved, logged = [], [], []
+
+        def place(plugin, state):
+            tried.append(plugin["name"])
+            if plugin["name"] == "A":
+                raise RuntimeError("disk full")
+        with patched(place_waiting=place, save_state=lambda state: saved.append(1), log=logged.append):
+            us.place_all_waiting(state, plugins)
+        self.assertEqual(["A", "C"], tried)
+        self.assertEqual(2, len(saved))
+        self.assertEqual(["A: placing the waiting build: RuntimeError: disk full"], logged)
+
+
+class OpenRun(unittest.TestCase):
+    def opened(self, state, sweep=lambda state: (["/q/P/old"], ["/q/P/stuck"])):
+        steps, logged = [], []
+
+        def swept(state):
+            steps.append("sweep")
+            return sweep(state)
+        with patched(place_all_waiting=lambda state: steps.append("place"), sweep_queue=swept, log=logged.append, PENDING="/q"):
+            us.open_run(state)
+        return steps, logged
+
+    def test_waiting_builds_are_placed_before_the_queue_is_swept(self):
+        steps, logged = self.opened({"P": {}})
+        self.assertEqual(["place", "sweep"], steps)
+        self.assertEqual(["queue: removed P/old, which no waiting build names",
+                          "queue: P/stuck is named by no waiting build and could not be removed"], logged)
+
+    def test_the_run_opens_with_it_before_any_chore(self):
+        class Stop(BaseException):
+            """Ends the run at its first save, before anything real is touched, whatever order the code has."""
+
+        def stop(state):
+            raise Stop()
+        steps = []
+        with tempfile.TemporaryDirectory() as folder, \
+                patched(STATE=os.path.join(folder, "state.json"), load_state=lambda: {}, reassert_notes=lambda state: [], save_state=stop,
+                        open_run=lambda state: steps.append("open"), snapshot_logs=lambda state: steps.append("snapshot") or [],
+                        prune_captures=lambda: steps.append("prune") or [], log=lambda line: None):
+            with self.assertRaises(Stop):
+                us.main()
+        self.assertEqual(["open", "snapshot", "prune"], steps)
+
+    def test_a_sweep_that_fails_is_logged_and_the_run_goes_on(self):
+        def broken(state):
+            raise OSError("permission denied")
+        steps, logged = self.opened({"P": {}}, sweep=broken)
+        self.assertEqual(["queue sweep: OSError: permission denied"], logged)
+
+
+class Lock(unittest.TestCase):
+    def test_a_lock_that_cannot_be_had_for_another_reason_is_an_error_not_another_run(self):
+        real = fcntl.flock
+
+        def refuse(code):
+            def flock(held, how):
+                raise OSError(code, os.strerror(code))
+            return flock
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                fcntl.flock = refuse(errno.EWOULDBLOCK)
+                self.assertIsNone(us.take_lock(os.path.join(folder, "lock")))
+                fcntl.flock = refuse(errno.ENOLCK)
+                with self.assertRaises(OSError):
+                    us.take_lock(os.path.join(folder, "lock"))
+            finally:
+                fcntl.flock = real
+
+    def test_a_second_run_gets_no_lock_until_the_first_has_ended(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "lock")
+            first = us.take_lock(path)
+            self.assertIsNotNone(first)
+            self.assertIsNone(us.take_lock(path))
+            first.close()
+            again = us.take_lock(path)
+            self.assertIsNotNone(again)
+            again.close()
+
+
+class Dispatch(unittest.TestCase):
+    plugin = {"fork": "someone/P", "branch": "patches"}
+
+    class Clock:
+        sleep = staticmethod(lambda seconds: None)
+        time = staticmethod(time.time)
+
+    def dispatch(self, listings):
+        calls = []
+
+        def sh(args, **kw):
+            calls.append(args[1:3])
+            return json.dumps(listings.pop(0)) if args[1:3] == ["run", "list"] else ""
+        with patched(sh=sh, time=self.Clock):
+            return us.dispatch_and_wait(self.plugin), calls
+
+    def test_the_run_before_this_one_is_not_taken_for_it(self):
+        done = {"databaseId": 7, "status": "completed", "conclusion": "success"}
+        result, calls = self.dispatch([[done], [done], [{"databaseId": 8, "status": "in_progress", "conclusion": ""}],
+                                       [{"databaseId": 8, "status": "completed", "conclusion": "failure"}]])
+        self.assertEqual(("failure", 8), result)
+        self.assertEqual([["run", "list"], ["workflow", "run"]], calls[:2])
+
+    def test_a_first_run_ever_is_taken(self):
+        result, _ = self.dispatch([[], [{"databaseId": 1, "status": "completed", "conclusion": "success"}]])
+        self.assertEqual(("success", 1), result)
+
+    def test_a_run_that_never_shows_up_ends_as_a_timeout_without_a_run(self):
+        done = {"databaseId": 7, "status": "completed", "conclusion": "success"}
+        with patched(RUN_TIMEOUT=0):
+            result, calls = self.dispatch([[done]])
+        self.assertEqual(("timeout", None), result)
+
+    def test_nothing_is_dispatched_when_the_runs_cannot_be_listed(self):
+        calls = []
+
+        def sh(args, **kw):
+            calls.append(args[1:3])
+            raise RuntimeError("gh run list: error connecting to api.github.com")
+        with patched(sh=sh, time=self.Clock), self.assertRaises(RuntimeError):
+            us.dispatch_and_wait(self.plugin)
+        self.assertEqual([["run", "list"]], calls)
+
+
+class Shell(unittest.TestCase):
+    def test_a_command_answers_with_its_output_and_a_failure_with_its_error(self):
+        self.assertEqual("x", us.sh(["echo", "x"]))
+        self.assertEqual("", us.sh(["false"], check=False))
+        with self.assertRaises(RuntimeError) as raised:
+            us.sh(["sh", "-c", "echo broken >&2; exit 3"])
+        self.assertIn("broken", str(raised.exception))
+
+    def test_a_command_that_never_answers_is_given_up(self):
+        started = time.time()
+        with self.assertRaises(RuntimeError) as raised:
+            us.sh(["sleep", "30"], timeout=0.2)
+        self.assertIn("no answer within 0.2 s", str(raised.exception))
+        self.assertLess(time.time() - started, 5)
+
+    def test_a_command_that_will_not_end_when_asked_is_killed(self):
+        started = time.time()
+        with patched(SH_GRACE=0.3), self.assertRaises(RuntimeError):
+            us.sh(["sh", "-c", "trap '' TERM; sleep 4 & wait"], timeout=0.2)
+        self.assertLess(time.time() - started, 2)
+
+
+class Limits(unittest.TestCase):
+    def calls(self, run):
+        made = []
+
+        def sh(args, **kw):
+            made.append((args, kw))
+            return "[]" if args[:2] == ["gh", "api"] else ""
+        with patched(sh=sh):
+            try:
+                run()
+            except RuntimeError:
+                pass
+        return made
+
+    def test_the_clone_fetch_has_its_own_limit(self):
+        plugin = {"clone": "/nonexistent/clone", "branch": "patches"}
+        args, kw = self.calls(lambda: us.sync_clone(plugin, "s" * 40))[0]
+        self.assertEqual(["git", "fetch", "fork", "patches"], args)
+        self.assertEqual({"cwd": "/nonexistent/clone", "timeout": us.FETCH_TIMEOUT}, kw)
+
+    def test_a_download_gets_the_long_limit(self):
+        plugin = {"name": "P", "fork": "someone/P"}
+        with patched(json=type("J", (), {"loads": staticmethod(lambda text: [{"name": "P-abc"}])})):
+            made = self.calls(lambda: us.download_artifact(plugin, 7, "/q/P/x"))
+        self.assertEqual(["gh", "run", "download", "7", "-R", "someone/P", "-n", "P-abc", "-D", "/q/P/x"], made[-1][0])
+        self.assertEqual({"timeout": us.DOWNLOAD_TIMEOUT}, made[-1][1])
+        self.assertGreater(us.DOWNLOAD_TIMEOUT, us.SH_TIMEOUT)
+
+
+class Notification(unittest.TestCase):
+    def test_the_notification_is_sent_with_its_text_quoted(self):
+        sent = []
+
+        class Runner:
+            run = staticmethod(lambda args, **kw: sent.append(args))
+        with patched(subprocess=Runner):
+            us.notify('P: "sync"', 'fatal: "x"')
+        self.assertEqual([["osascript", "-e", 'display notification "fatal: \\"x\\"" with title "P: \\"sync\\""']], sent)
+
+    def test_a_quote_or_a_backslash_in_the_text_stays_inside_the_string(self):
+        self.assertEqual('"plain"', us.quoted("plain"))
+        self.assertEqual('"fatal: unable to access \\"https://x\\""', us.quoted('fatal: unable to access "https://x"'))
+        self.assertEqual('"a\\\\b"', us.quoted("a\\b"))
+
+
+class Holds2(unittest.TestCase):
+    def test_a_hold_that_has_ended_is_lifted_and_its_waiting_build_placed(self):
+        pending = {"dest": "/q/P/x", "upstream": "u" * 40, "sha": "s" * 40}
+        state = {"P": {"pending_install": pending, "hold": {"until": "2026-11-01T00:00:00", "game_version": "g", "reason": None, "note": None}}}
+        placed, logged = [], []
+        with patched(game_version=lambda: "g", notify=lambda *a: None, log=logged.append,
+                     finish_install=lambda plugin, st, pending: placed.append(pending)):
+            us.sync_one({"name": "P"}, state)
+        self.assertEqual([pending], placed)
+        self.assertNotIn("hold", state["P"])
+        self.assertIn("hold over", logged[0])
+
+
+class SaveState(unittest.TestCase):
+    def test_a_save_leaves_the_whole_state_and_no_temp_file_behind(self):
+        with tempfile.TemporaryDirectory() as folder, patched(STATE=os.path.join(folder, "state.json")):
+            us.save_state({"P": {"installed_sha": "a"}})
+            us.save_state({"P": {"installed_sha": "b"}})
+            self.assertEqual({"P": {"installed_sha": "b"}}, us.load_state())
+            self.assertEqual(["state.json"], os.listdir(folder))
+
+    def test_a_save_that_fails_leaves_the_file_as_it_was_and_no_temp_file(self):
+        with tempfile.TemporaryDirectory() as folder, patched(STATE=os.path.join(folder, "state.json")):
+            us.save_state({"P": {"installed_sha": "a"}})
+            with self.assertRaises(TypeError):
+                us.save_state({"P": object()})
+            self.assertEqual({"P": {"installed_sha": "a"}}, us.load_state())
+            self.assertEqual(["state.json"], os.listdir(folder))
+
+    def test_two_saves_do_not_share_a_temp_file(self):
+        made = []
+        real = tempfile.mkstemp
+
+        class Temp:
+            @staticmethod
+            def mkstemp(**kw):
+                handle, path = real(**kw)
+                made.append(path)
+                return handle, path
+        with tempfile.TemporaryDirectory() as folder, patched(STATE=os.path.join(folder, "state.json"), tempfile=Temp):
+            us.save_state({})
+            us.save_state({})
+        self.assertEqual(2, len(set(made)))
+        self.assertTrue(all(os.path.dirname(path) == folder for path in made))
+
+
+class SaveEntry(unittest.TestCase):
+    def test_only_the_named_entry_is_written_over_what_the_file_holds_now(self):
+        with tempfile.TemporaryDirectory() as folder, patched(STATE=os.path.join(folder, "state.json")):
+            placed = {"installed_sha": "new", "synced_upstream": "u2"}
+            us.save_state({"A": placed, "B": {"hold": None}, "Gear plan": {"items": 1}})
+            copy = {"A": {"installed_sha": "old", "pending_install": {"dest": "/q/A/x"}}, "B": {"hold": {"until": "2026-12-31"}}}
+            us.save_entry(copy, "B")
+            self.assertEqual({"A": placed, "B": {"hold": {"until": "2026-12-31"}}, "Gear plan": {"items": 1}}, us.load_state())
+            us.save_entry({}, "Gear plan")
+            self.assertEqual({"A": placed, "B": {"hold": {"until": "2026-12-31"}}}, us.load_state())
+
+
+class ByHand(unittest.TestCase):
+    def test_a_command_by_hand_writes_back_only_its_own_plugin(self):
+        held = {"hold": {"until": "2026-12-31T00:00:00"}}
+        with tempfile.TemporaryDirectory() as folder, patched(STATE=os.path.join(folder, "state.json"), PLUGINS=[{"name": "P"}, {"name": "Q"}]):
+            us.save_state({"P": held, "Q": {"pending_install": {"dest": "/q/Q/x"}}})
+
+            def release(st):
+                # a run saves meanwhile: it placed what waited for the other plugin
+                us.save_state({"P": held, "Q": {"installed_sha": "new"}})
+                st.pop("hold")
+            with patched(end_hold=release, log=lambda line: None), contextlib.redirect_stdout(io.StringIO()):
+                us.by_hand("--release", "P")
+            self.assertEqual({"P": {}, "Q": {"installed_sha": "new"}}, us.load_state())
+
+    def test_a_placement_by_hand_that_fails_is_still_saved(self):
+        state, saved = {"P": {"pending_install": {"dest": "/q/P/x", "upstream": "u" * 40, "sha": "s" * 40}}}, []
+
+        def finish(plugin, st, pending, while_running=False):
+            st["installed_sha"] = "half"
+            raise OSError("disk full")
+        with patched(PLUGINS=[{"name": "P"}], load_state=lambda: state, save_state=lambda state: saved.append(json.dumps(state)),
+                     finish_install=finish):
+            with self.assertRaises(OSError):
+                us.by_hand("--install-now", "P")
+        self.assertEqual(["half"], [json.loads(text)["P"]["installed_sha"] for text in saved])
+
+    def test_a_build_queued_before_a_later_step_failed_is_still_saved(self):
+        state, saved = {}, []
+
+        def build(plugin, st, head):
+            st["pending_install"] = {"dest": "/q/P/x", "upstream": head, "sha": "s" * 40}
+            raise RuntimeError("install: disk full")
+        with patched(PLUGINS=[{"name": "P"}], load_state=lambda: state, save_state=lambda state: saved.append(json.dumps(state)),
+                     build_and_queue=build, branch_head=lambda plugin: "b" * 40, upstream_head=lambda plugin: "u" * 40,
+                     log=lambda line: None):
+            with self.assertRaises(RuntimeError):
+                us.by_hand("--build", "P")
+        self.assertEqual(1, len(saved))
+        self.assertEqual("/q/P/x", json.loads(saved[0])["P"]["pending_install"]["dest"])
+
+
+class CommandLine(unittest.TestCase):
+    def test_no_words_is_a_run_and_the_known_ones_keep_their_meaning(self):
+        self.assertEqual("run", us.command([]))
+        for word in ("--build", "--install-now", "--hold", "--release"):
+            self.assertEqual("by hand", us.command([word, "IINACT"]))
+        self.assertEqual("by hand", us.command(["--hold", "IINACT", "14", "a", "reason"]))
+        self.assertEqual("baseline", us.command(["--gear-plan-updated"]))
+        for args in (["--help"], ["-h"], ["--build", "IINACT", "--help"], ["--hold", "IINACT", "-h"]):
+            self.assertEqual("help", us.command(args), args)
+
+    def test_words_it_does_not_know_are_not_understood(self):
+        for args in (["--nonsense"], ["--build"], ["--install-now"], ["--hold"], ["--gear-plan-updated", "x"], ["IINACT"], [""],
+                     ["--build", "IINACT", "extra"], ["--install-now", "IINACT", "extra"], ["--release", "IINACT", "extra"]):
+            self.assertIsNone(us.command(args), args)
+
+    def test_the_usage_names_every_option(self):
+        for word in ("--build", "--install-now", "--hold", "--release", "--gear-plan-updated"):
+            self.assertIn(word, us.USAGE)
+
+    def test_only_a_run_and_a_build_by_hand_share_the_lock(self):
+        self.assertTrue(us.builds("run", []))
+        self.assertTrue(us.builds("by hand", ["--build", "P"]))
+        for args in (["--install-now", "P"], ["--hold", "P"], ["--release", "P"]):
+            self.assertFalse(us.builds("by hand", args), args)
+        self.assertFalse(us.builds("baseline", ["--gear-plan-updated"]))
+
+    def started(self, args, lock="free"):
+        """What a command line set going: (calls, printed, the exit it ended with)."""
+        calls, printed, ended = [], io.StringIO(), None
+
+        class Held:
+            close = staticmethod(lambda: calls.append("unlock"))
+
+        def take():
+            calls.append("lock")
+            if lock == "broken":
+                raise OSError(errno.ENOLCK, "no locks available")
+            return Held() if lock == "free" else None
+        with patched(main=lambda: calls.append("run"), by_hand=lambda *a: calls.append(a), log=lambda line: calls.append(line),
+                     take_lock=take, load_state=lambda: {us.GEAR_SOURCE: {}}, save_entry=lambda state, key: calls.append("saved " + key),
+                     gear_plan_updated=lambda *a: calls.append("baseline"), xivapi_key=lambda: "k", game_version=lambda: "g"), \
+                contextlib.redirect_stdout(printed):
+            try:
+                us.cli(args)
+            except SystemExit as ex:
+                ended = str(ex.code)
+        return calls, printed.getvalue(), ended
+
+    def test_help_prints_the_usage_and_starts_nothing(self):
+        self.assertEqual(([], us.USAGE + "\n", None), self.started(["--help"]))
+
+    def test_a_word_it_does_not_know_starts_nothing_and_ends_in_an_error(self):
+        calls, printed, ended = self.started(["--nonsense"])
+        self.assertEqual(([], ""), (calls, printed))
+        self.assertTrue(ended.startswith("not understood: --nonsense\n"))
+
+    def test_no_words_start_one_run_under_the_lock_which_is_let_go_after_it(self):
+        self.assertEqual((["lock", "run", "unlock"], "", None), self.started([]))
+
+    def test_a_run_leaves_the_work_to_one_that_holds_the_lock(self):
+        self.assertEqual((["lock", "another run is under way; this one leaves the work to it"], "", None), self.started([], lock="held"))
+
+    def test_a_build_by_hand_waits_its_turn_and_the_short_commands_do_not(self):
+        calls, _, ended = self.started(["--build", "P"], lock="held")
+        self.assertEqual(["lock"], calls)
+        self.assertIn("a sync run is under way", ended)
+        self.assertEqual((["lock", ("--build", "P", []), "unlock"], "", None), self.started(["--build", "P"]))
+        for args in (["--install-now", "P"], ["--hold", "P", "3"], ["--release", "P"]):
+            self.assertEqual(([(args[0], "P", args[2:])], "", None), self.started(args, lock="held"), args)
+        calls, printed, ended = self.started(["--gear-plan-updated"], lock="held")
+        self.assertEqual((["baseline", "saved " + us.GEAR_SOURCE], None), (calls, ended))
+
+    def test_a_lock_that_cannot_be_taken_is_said_and_the_run_goes_ahead(self):
+        calls, _, ended = self.started([], lock="broken")
+        self.assertEqual("lock", calls[0])
+        self.assertIn("the run lock could not be taken", calls[1])
+        self.assertEqual(("run", None), (calls[2], ended))
+
+    def test_the_lock_is_held_for_as_long_as_the_run_lasts(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as folder, patched(LOCK=os.path.join(folder, "lock")):
+            with patched(main=lambda: seen.append(us.take_lock())):
+                us.cli([])
+            after = us.take_lock()
+            self.assertEqual([None], seen)
+            self.assertIsNotNone(after)
+            after.close()
 
 
 class Compatibility(unittest.TestCase):

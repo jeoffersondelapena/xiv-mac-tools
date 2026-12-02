@@ -9,3 +9,6 @@ pinned-port
 __pycache__/
 iinact-stall-report-draft.md
 log-archive/
+pending/
+upstream-sync.lock
+*.tmp

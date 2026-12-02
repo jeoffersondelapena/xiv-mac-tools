@@ -19,7 +19,7 @@ By hand, for a change made in a fork itself (pushed first): `--build NAME` runs 
 queues the verified build exactly as a sync would; `--install-now NAME` places a queued build while the game
 runs, for the player to switch the plugin off and on.
 """
-import datetime, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import datetime, errno, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from attention import ATTENTION, attention_lines, set_attention  # noqa: E402,F401
 
@@ -29,12 +29,27 @@ BASE = os.path.expanduser("~/Library/Application Support/XIV on Mac")
 STATE = os.path.join(BASE, "wedge-watch", "upstream-sync-state.json")
 LOG = os.path.join(BASE, "wedge-watch", "upstream-sync.log")
 WORKFLOW = "upstream-sync.yml"
+USAGE = """upstream_sync.py                               one run, as the hourly agent makes it
+upstream_sync.py --build NAME                  run the fork's workflow for a change made in the fork, queue the build
+upstream_sync.py --install-now NAME            place a queued build while the game runs
+upstream_sync.py --hold NAME [DAYS] [REASON]   park a fork's sync
+upstream_sync.py --release NAME                end a hold
+upstream_sync.py --gear-plan-updated           take a new baseline for the gear note"""
 HOLD_DAYS = 14   # a parked fork sync wakes on this date, or sooner when the game moves to a new version
 LOG_DIR = os.path.join(BASE, "logs")
 LOG_ARCHIVE = os.path.join(BASE, "wedge-watch", "log-archive")
 LOG_ARCHIVE_KEEP = 30
 LOG_SOURCES = ("dalamud.log", "dalamud.old.log")
 WATCH_DIR = os.path.join(BASE, "wedge-watch")
+# builds waiting for the game to close; the system temp folder is emptied at a restart, which lost one
+PENDING = os.path.join(WATCH_DIR, "pending")
+# a queued folder no waiting build names is left this long: a download under way is named only once it is checked
+QUEUE_REST = 6 * 3600
+LOCK = os.path.join(WATCH_DIR, "upstream-sync.lock")
+SH_TIMEOUT = 900
+DOWNLOAD_TIMEOUT = 1800
+FETCH_TIMEOUT = 600
+SH_GRACE = 10   # a command past its limit is asked to end and given this long before it is killed
 # the watchers' captures, newest kept per kind (an httpfail event is one report plus up to two samples)
 CAPTURE_KEEP = {"boot-*.txt": 30, "wedge-sample-*.txt": 5, "hang-sample-*.txt": 5, "stall-sample-*.txt": 5, "httpfail-*.txt": 15,
                 "iinact-stall*.txt": 2, "exit-stuck-*.txt": 10,
@@ -103,15 +118,42 @@ def log(msg):
         f.write(line + "\n")
 
 
+def quoted(text):
+    """Text as an AppleScript string; a quote in it would otherwise end the string and the notification never shows."""
+    return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def notify(title, text):
-    subprocess.run(["osascript", "-e", f'display notification "{text}" with title "{title}"'], capture_output=True)
+    subprocess.run(["osascript", "-e", f"display notification {quoted(text)} with title {quoted(title)}"], capture_output=True)
 
 
-def sh(args, cwd=None, check=True):
-    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
-    if check and r.returncode != 0:
-        raise RuntimeError(f"{' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}")
-    return r.stdout.strip()
+def text_of(path):
+    # a byte-order mark at the start, which some tools write, is not part of the text
+    with open(path, encoding="utf-8-sig") as f:
+        return f.read()
+
+
+def sh(args, cwd=None, check=True, timeout=SH_TIMEOUT):
+    proc = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException as ex:
+        # asked to end before it is killed: git then removes its lock files, which a kill leaves behind in the clone
+        proc.terminate()
+        try:
+            proc.wait(timeout=SH_GRACE)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        # not read to the end: a helper the command started can hold them open long after it
+        proc.stdout.close()
+        proc.stderr.close()
+        if isinstance(ex, subprocess.TimeoutExpired):
+            raise RuntimeError(f"{' '.join(args)}: no answer within {timeout} s") from None
+        raise
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"{' '.join(args)}: {err.strip() or out.strip()}")
+    return out.strip()
 
 
 def game_in_listing(out):
@@ -206,8 +248,59 @@ def clone_is_clean(status_short, unpushed):
 
 
 def waiting_build_present(dest, manifest):
-    """A build waits for the game to close in a temp folder, which the system clears after a few days or a restart."""
+    """Whether a queued build is still on disk; one queued by an older version sits in a temp folder the system clears."""
     return os.path.isfile(os.path.join(dest, manifest))
+
+
+def queue_folder(name, root=None):
+    """A new folder for one plugin's download."""
+    home = os.path.join(root or PENDING, name)
+    os.makedirs(home, exist_ok=True)
+    return tempfile.mkdtemp(dir=home)
+
+
+def queued_folders(root=None):
+    """Every queued download as (path, time of its last change)."""
+    root, out = root or PENDING, []
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        home = os.path.join(root, name)
+        for entry in sorted(os.listdir(home)) if os.path.isdir(home) else []:
+            path = os.path.join(home, entry)
+            # Finder leaves a file of its own in a folder that was looked at
+            if os.path.isdir(path):
+                out.append((path, os.path.getmtime(path)))
+    return out
+
+
+def stale_queue(folders, named, now, rest=QUEUE_REST):
+    """The queued folders to remove: named by no waiting build and unchanged for `rest` seconds."""
+    named = {os.path.realpath(path) for path in named}
+    return [path for path, changed in folders if os.path.realpath(path) not in named and now - changed > rest]
+
+
+def sweep_queue(state, now=None, root=None):
+    """Remove what was left behind in the queue; returns (removed, could not be removed). A folder a waiting build names
+    is never removed here; it goes when its build is placed."""
+    named = [st["pending_install"].get("dest") for st in state.values() if isinstance(st, dict) and st.get("pending_install")]
+    stale = stale_queue(queued_folders(root), [path for path in named if path], time.time() if now is None else now)
+    for path in stale:
+        shutil.rmtree(path, ignore_errors=True)
+    return [path for path in stale if not os.path.exists(path)], [path for path in stale if os.path.exists(path)]
+
+
+def take_lock(path=None):
+    """The lock one run holds from start to end, or None while another run holds it; it ends with the process.
+    Two runs would each write back their own copy of the state."""
+    import fcntl
+    held = open(path or LOCK, "w")
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as ex:
+        held.close()
+        if ex.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            return None
+        raise
+    return held
 
 
 # --- github --------------------------------------------------------------------------------------
@@ -220,19 +313,26 @@ def branch_head(plugin):
     return sh(["gh", "api", f"repos/{plugin['fork']}/commits/{plugin['branch']}", "--jq", ".sha"])
 
 
+def latest_run(plugin):
+    runs = json.loads(sh(["gh", "run", "list", "-R", plugin["fork"], "--workflow", WORKFLOW, "-L", "1",
+                          "--json", "databaseId,status,conclusion"]))
+    return runs[0] if runs else None
+
+
 def dispatch_and_wait(plugin):
-    """Run the fork's workflow and return (conclusion, run id, head sha of the run)."""
+    """Run the fork's workflow and return (conclusion, run id) of the run this call started."""
+    before = latest_run(plugin)
     sh(["gh", "workflow", "run", WORKFLOW, "-R", plugin["fork"], "--ref", plugin["branch"]])
     time.sleep(10)
     run_id = None
     deadline = time.time() + RUN_TIMEOUT
     while time.time() < deadline:
-        runs = json.loads(sh(["gh", "run", "list", "-R", plugin["fork"], "--workflow", WORKFLOW, "-L", "1",
-                              "--json", "databaseId,status,conclusion"]))
-        if runs:
-            run_id = runs[0]["databaseId"]
-            if runs[0]["status"] == "completed":
-                return runs[0]["conclusion"], run_id
+        run = latest_run(plugin)
+        # the list can show the run before this one for a while yet, and its build is not this head's
+        if run and not (before and run["databaseId"] == before["databaseId"]):
+            run_id = run["databaseId"]
+            if run["status"] == "completed":
+                return run["conclusion"], run_id
         time.sleep(30)
     return "timeout", run_id
 
@@ -243,7 +343,7 @@ def download_artifact(plugin, run_id, dest):
     names = [a["name"] for a in arts if a["name"].startswith(plugin["name"] + "-")]
     if len(names) != 1:
         raise RuntimeError(f"expected one artifact, found {names}")
-    sh(["gh", "run", "download", str(run_id), "-R", plugin["fork"], "-n", names[0], "-D", dest])
+    sh(["gh", "run", "download", str(run_id), "-R", plugin["fork"], "-n", names[0], "-D", dest], timeout=DOWNLOAD_TIMEOUT)
     return names[0]
 
 
@@ -257,8 +357,8 @@ def local_api_level():
 
 def artifact_api_level(dest, manifest):
     try:
-        return int(json.load(open(os.path.join(dest, manifest)))["DalamudApiLevel"])
-    except (OSError, ValueError, KeyError):
+        return int(json.loads(text_of(os.path.join(dest, manifest)))["DalamudApiLevel"])
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
@@ -283,7 +383,7 @@ def install(plugin, dest):
 def sync_clone(plugin, sha):
     """Fast-forward the local clone to the rebased branch, only when nothing local would be lost."""
     clone, branch = plugin["clone"], plugin["branch"]
-    sh(["git", "fetch", "fork", branch], cwd=clone)
+    sh(["git", "fetch", "fork", branch], cwd=clone, timeout=FETCH_TIMEOUT)
     status = sh(["git", "status", "--short"], cwd=clone)
     # A rebase rewrites every commit, so compare patches, not hashes: only work that is truly absent upstream counts.
     unpushed = sum(1 for l in sh(["git", "cherry", f"fork/{branch}", branch], cwd=clone, check=False).splitlines() if l.startswith("+"))
@@ -764,16 +864,34 @@ def gear_plan_updated(state, api_key, version, fetch=xivapi_json, fetch_text=htt
 
 def load_state():
     try:
-        return json.load(open(STATE))
+        with open(STATE) as f:
+            return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
 def save_state(state):
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f, indent=2)
-    os.replace(tmp, STATE)
+    # a temp file of its own: a by-hand command and a run saving at once would write into each other's
+    handle, tmp = tempfile.mkstemp(dir=os.path.dirname(STATE), prefix=os.path.basename(STATE) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp, STATE)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def save_entry(state, key):
+    """Write one entry back over what the file holds now. A by-hand command works on a copy read when it started, and
+    all of that copy written back would undo what a run saved meanwhile, a placed build among it."""
+    fresh = load_state()
+    if key in state:
+        fresh[key] = state[key]
+    else:
+        fresh.pop(key, None)
+    save_state(fresh)
 
 
 def standing_note(state, source):
@@ -858,19 +976,35 @@ def build_and_queue(plugin, st, head):
         notify(f"{name}: upstream sync needs a hand", f"The rebase or build failed (run {run_id}).")
         remember_note(st, name, f"upstream sync needs a hand (workflow run {run_id} {conclusion})")
         return
-    dest = tempfile.mkdtemp(prefix=f"{name}-")
-    download_artifact(plugin, run_id, dest)
-    bad = verify_hashes(open(os.path.join(dest, "SHA256SUMS")).read(),
-                        lambda rel: open(os.path.join(dest, rel), "rb").read() if os.path.exists(os.path.join(dest, rel)) else None)
+    dest = queue_folder(name)
+    try:
+        download_artifact(plugin, run_id, dest)
+        bad = verify_hashes(text_of(os.path.join(dest, "SHA256SUMS")),
+                            lambda rel: open(os.path.join(dest, rel), "rb").read() if os.path.exists(os.path.join(dest, rel)) else None)
+        level, local = None if bad else artifact_api_level(dest, plugin["manifest"]), local_api_level()
+        sha = None if bad else text_of(os.path.join(dest, "COMMIT")).strip()
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
     if bad:
+        shutil.rmtree(dest, ignore_errors=True)
         st["failed_upstream"] = head
         st["failed_branch"] = branch_head(plugin)
         log(f"{name}: artifact hash mismatch on {bad}; not installed")
         notify(f"{name}: build rejected", "Downloaded files did not match their hash list.")
         remember_note(st, name, "a downloaded build failed its hash check and was not installed")
         return
-    level, local = artifact_api_level(dest, plugin["manifest"]), local_api_level()
+    if level is None:
+        # Dalamud loads no plugin without one, and the build before it may still load
+        shutil.rmtree(dest, ignore_errors=True)
+        st["failed_upstream"] = head
+        st["failed_branch"] = branch_head(plugin)
+        log(f"{name}: the build's manifest names no Dalamud API level; not installed")
+        notify(f"{name}: build rejected", "Its manifest names no Dalamud API level.")
+        remember_note(st, name, "a downloaded build's manifest names no Dalamud API level and was not installed")
+        return
     if not api_level_compatible(level, local):
+        shutil.rmtree(dest, ignore_errors=True)
         st["failed_upstream"] = head
         st["failed_branch"] = branch_head(plugin)
         st["failed_api_level"] = local
@@ -878,11 +1012,44 @@ def build_and_queue(plugin, st, head):
         notify(f"{name}: build not installed", f"Built for Dalamud API {level}; this Mac runs {local}.")
         remember_note(st, name, f"an upstream build for Dalamud API {level} is waiting; this Mac runs API {local}")
         return
-    st["pending_install"] = {"dest": dest, "upstream": head, "sha": open(os.path.join(dest, "COMMIT")).read().strip()}
+    st["pending_install"] = {"dest": dest, "upstream": head, "sha": sha}
     if failure_over(st):
         set_attention(name, None)
         log(f"{name}: the earlier failure is over; its note is cleared")
     return finish_install(plugin, st, st["pending_install"])
+
+
+def place_waiting(plugin, state, running=None):
+    """Install a plugin's waiting build when the game is closed and no hold stands; the sync pass does everything else."""
+    st = state.get(plugin["name"]) or {}
+    if st.get("pending_install") and not st.get("hold") and not (game_running() if running is None else running):
+        finish_install(plugin, st, st["pending_install"])
+
+
+def place_all_waiting(state, plugins=None):
+    """Place every waiting build that can be placed now. Each is saved as it is done, and one that fails leaves the
+    others alone."""
+    for plugin in PLUGINS if plugins is None else plugins:
+        if not (state.get(plugin["name"]) or {}).get("pending_install"):
+            continue
+        try:
+            place_waiting(plugin, state)
+        except Exception as ex:
+            log(f"{plugin['name']}: placing the waiting build: {type(ex).__name__}: {ex}")
+        save_state(state)
+
+
+def open_run(state):
+    """What a run does before its chores: place the waiting builds, then tidy the queue."""
+    place_all_waiting(state)
+    try:
+        removed, left = sweep_queue(state)
+        for path in removed:
+            log(f"queue: removed {os.path.relpath(path, PENDING)}, which no waiting build names")
+        for path in left:
+            log(f"queue: {os.path.relpath(path, PENDING)} is named by no waiting build and could not be removed")
+    except Exception as ex:
+        log(f"queue sweep: {type(ex).__name__}: {ex}")
 
 
 def finish_install(plugin, st, pending, while_running=False):
@@ -890,7 +1057,8 @@ def finish_install(plugin, st, pending, while_running=False):
     if not waiting_build_present(pending["dest"], plugin["manifest"]):
         # installing from an emptied folder would record a build that never arrived
         st.pop("pending_install", None)
-        log(f"{name}: the waiting build {pending['sha'][:7]} is gone from {pending['dest']}; the next tick builds it again")
+        log(f"{name}: the waiting build {pending['sha'][:7]} is gone from {pending['dest']}; it is built again when the sync "
+            f"next takes up this plugin, and a build asked for with --build has to be asked for again")
         return
     running = game_running()
     if running and not while_running:
@@ -898,10 +1066,13 @@ def finish_install(plugin, st, pending, while_running=False):
         return
     install(plugin, pending["dest"])
     sums = os.path.join(pending["dest"], "SHA256SUMS")
-    if os.path.exists(sums) and solver_sha_from_sums(open(sums).read()) is not None:
-        st["solver_sha256"] = solver_sha_from_sums(open(sums).read())
-    note = sync_clone(plugin, pending["sha"])
-    shutil.rmtree(pending["dest"], ignore_errors=True)
+    if os.path.exists(sums) and solver_sha_from_sums(text_of(sums)) is not None:
+        st["solver_sha256"] = solver_sha_from_sums(text_of(sums))
+    try:
+        note = sync_clone(plugin, pending["sha"])
+    except Exception as ex:
+        # the build is placed; without the network the clone waits for the next install
+        note = f"clone not synced: {type(ex).__name__}: {str(ex)[:160]}"
     st["synced_upstream"] = pending["upstream"]
     st["installed_sha"] = pending["sha"]
     st.pop("pending_install", None)
@@ -913,12 +1084,25 @@ def finish_install(plugin, st, pending, while_running=False):
     when = "while the game runs; it loads when the plugin is switched off and on" if running else "loads at the next launch"
     log(f"{name}: installed build {pending['sha'][:7]} (upstream {pending['upstream'][:7]}), {when}; {note}")
     notify(f"{name} updated", f"Build {pending['sha'][:7]} on upstream {pending['upstream'][:7]}; {when}. {note}.")
+    remove_placed(pending["dest"], plugin["manifest"])
+
+
+def remove_placed(dest, manifest):
+    """A placed build's folder goes, so an older copy of the state that still names it finds nothing to place again.
+    The manifest goes first: a removal cut short then leaves nothing that passes for a waiting build."""
+    try:
+        os.remove(os.path.join(dest, manifest))
+    except OSError:
+        pass
+    shutil.rmtree(dest, ignore_errors=True)
 
 
 def main():
     state = load_state()
     for source, note in reassert_notes(state):
         set_attention(source, note)
+    # before the slow chores: a run cut short by a shutdown has then still placed what was waiting
+    open_run(state)
     try:
         for name in snapshot_logs(state):
             log(f"dalamud log copied to log-archive/{name}")
@@ -992,37 +1176,88 @@ def by_hand(action, name, rest=()):
         sys.exit(f"unknown plugin {name}; known: {', '.join(p['name'] for p in PLUGINS)}")
     state = load_state()
     st = state.setdefault(name, {})
-    if action == "--hold":
-        days = int(rest[0]) if rest and rest[0].isdigit() else HOLD_DAYS
-        reason = " ".join(rest[1:] if rest and rest[0].isdigit() else rest) or None
-        hold = start_hold(st, datetime.datetime.now(), game_version(), days, reason)
-        set_attention(name, None)
-        log(f"{name}: sync held until {hold['until'][:10]} or the next game version; the note rests ({reason or 'no reason given'})")
-        print(f"{name}: held until {hold['until'][:10]} or the next game version; the in-game note rests until then")
-    elif action == "--release":
-        if not st.get("hold"):
-            print(f"{name}: no hold stands")
+    try:
+        if action == "--hold":
+            days = int(rest[0]) if rest and rest[0].isdigit() else HOLD_DAYS
+            reason = " ".join(rest[1:] if rest and rest[0].isdigit() else rest) or None
+            hold = start_hold(st, datetime.datetime.now(), game_version(), days, reason)
+            set_attention(name, None)
+            log(f"{name}: sync held until {hold['until'][:10]} or the next game version; the note rests ({reason or 'no reason given'})")
+            print(f"{name}: held until {hold['until'][:10]} or the next game version; the in-game note rests until then")
+        elif action == "--release":
+            if not st.get("hold"):
+                print(f"{name}: no hold stands")
+            else:
+                end_hold(st)
+                log(f"{name}: hold released by hand; the upstream sync runs at the next tick")
+                print(f"{name}: hold released; the sync runs at the next hourly tick")
+        elif action == "--build":
+            log(f"{name}: running the fork's workflow for {branch_head(plugin)[:7]}, a change made in the fork itself")
+            build_and_queue(plugin, st, upstream_head(plugin))
+        elif st.get("pending_install"):
+            finish_install(plugin, st, st["pending_install"], while_running=True)
         else:
-            end_hold(st)
-            log(f"{name}: hold released by hand; the upstream sync runs at the next tick")
-            print(f"{name}: hold released; the sync runs at the next hourly tick")
-    elif action == "--build":
-        log(f"{name}: running the fork's workflow for {branch_head(plugin)[:7]}, a change made in the fork itself")
-        build_and_queue(plugin, st, upstream_head(plugin))
-    elif st.get("pending_install"):
-        finish_install(plugin, st, st["pending_install"], while_running=True)
-    else:
-        print(f"{name}: no build is waiting")
-    save_state(state)
+            print(f"{name}: no build is waiting")
+    finally:
+        # a build queued before a later step failed must stay named, or nothing would place it
+        save_entry(state, name)
+
+
+def command(args):
+    """What the words after the script's name ask for, or None when they are not understood."""
+    if not args:
+        return "run"
+    if any(word in ("-h", "--help") for word in args):
+        return "help"
+    if len(args) == 2 and args[0] in ("--build", "--install-now", "--release"):
+        return "by hand"
+    if len(args) >= 2 and args[0] == "--hold":
+        return "by hand"
+    if args == ["--gear-plan-updated"]:
+        return "baseline"
+    return None
+
+
+def builds(asked, args):
+    """Whether the command can run a fork's workflow. Two of those at once would each take the other's run for its own,
+    so they share a lock; the short by-hand commands stay usable while a run is under way."""
+    return asked == "run" or (asked == "by hand" and args[0] == "--build")
+
+
+def cli(args):
+    asked = command(args)
+    if asked == "help":
+        print(USAGE)
+        return
+    if asked is None:
+        # a word it does not know must not start a whole run
+        sys.exit(f"not understood: {' '.join(args)}\n{USAGE}")
+    held = None
+    if builds(asked, args):
+        try:
+            held = take_lock()
+        except OSError as ex:
+            log(f"the run lock could not be taken ({ex}); working without it")
+            held = False
+        if held is None:
+            if asked == "run":
+                log("another run is under way; this one leaves the work to it")
+                return
+            sys.exit("a sync run is under way (minutes as a rule, hours on a patch day); try again when it has ended")
+    try:
+        if asked == "run":
+            main()
+        elif asked == "by hand":
+            by_hand(args[0], args[1], args[2:])
+        else:
+            state = load_state()
+            gear_plan_updated(state, xivapi_key(), game_version())
+            save_entry(state, GEAR_SOURCE)
+            print(f"{GEAR_SOURCE}: baseline of {len(state[GEAR_SOURCE].get('items', {}))} items taken, note cleared")
+    finally:
+        if held:
+            held.close()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] in ("--build", "--install-now", "--hold", "--release"):
-        by_hand(sys.argv[1], sys.argv[2], sys.argv[3:])
-    elif len(sys.argv) == 2 and sys.argv[1] == "--gear-plan-updated":
-        state = load_state()
-        gear_plan_updated(state, xivapi_key(), game_version())
-        save_state(state)
-        print(f"{GEAR_SOURCE}: baseline of {len(state[GEAR_SOURCE].get('items', {}))} items taken, note cleared")
-    else:
-        main()
+    cli(sys.argv[1:])
