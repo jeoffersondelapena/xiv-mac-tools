@@ -285,7 +285,8 @@ class FinishInstall(unittest.TestCase):
         open(os.path.join(dest, "P.json"), "w").close()
         st = {"pending_install": {"dest": dest, "upstream": "u" * 40, "sha": "s" * 40}, "installed_sha": "old"}
         installed, logged = [], []
-        with patched(game_running=lambda: running, install=lambda plugin, dest: installed.append(dest), sync_clone=clone,
+        with patched(game_running=lambda: running, game_version=lambda: "2026.11.25.0000.0000", game_listing=lambda: "",
+                     version_written=lambda: 0.0, install=lambda plugin, dest: installed.append(dest), sync_clone=clone,
                      log=logged.append, notify=lambda *a: None, set_attention=lambda *a: None):
             us.finish_install(self.plugin, st, st["pending_install"], while_running=while_running)
         return st, installed, logged
@@ -350,6 +351,168 @@ class FinishInstall(unittest.TestCase):
             self.assertIn("while the game runs", logged[0])
 
 
+class RefusedBuild(unittest.TestCase):
+    game = "2026.11.25.0000.0000"
+    WINDOW = 'Z:\\Users\\x\\Library\\Application Support\\XIV on Mac\\ffxiv\\game\\ffxiv_dx11.exe //**sqex0003token'
+    NATIVE = '/Users/x/Library/Application Support/XIV on Mac/ffxiv/game/ffxiv_dx11.exe //**sqex0003token'
+    SHELL = '/bin/zsh -c echo Z:\\x\\game\\ffxiv_dx11.exe //token'
+
+    def manifest(self, folder, applicable, raw=None):
+        path = os.path.join(folder, "P.json")
+        with open(path, "wb") as f:
+            f.write(raw if raw is not None else json.dumps({"ApplicableVersion": applicable, "DalamudApiLevel": 15}).encode())
+        return path
+
+    def test_a_game_version_compares_by_its_numbers(self):
+        self.assertEqual((2026, 11, 25, 0, 0), us.version_key("2026.11.25.0000.0000"))
+        self.assertLess(us.version_key("2026.11.03.0000.0000"), us.version_key("2026.11.25.0000.0000"))
+        self.assertLess(us.version_key("2026.9.30.0000.0000"), us.version_key("2026.10.01.0000.0000"))
+        for text in ("any", "ANY", "", None, "2026.11.25", "2026.11.25.0000", "2026.11.25.0000.x", "2026.11.25.0000.0000.1",
+                     "2026.11.25.0000. 0", "2026.11.25.0000.\u00b2", "2026.11.25.0000.\u0663"):
+            self.assertIsNone(us.version_key(text), text)
+
+    def test_only_a_build_for_an_older_game_version_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertTrue(us.refused_by_game(self.manifest(folder, "2026.11.03.0000.0000"), self.game))
+            self.assertFalse(us.refused_by_game(self.manifest(folder, "2026.11.25.0000.0000"), self.game))
+            self.assertFalse(us.refused_by_game(self.manifest(folder, "2026.12.09.0000.0000"), self.game))
+            for other in ("any", "ANY", None, 7, "2026.11.03"):
+                self.assertFalse(us.refused_by_game(self.manifest(folder, other), self.game), other)
+            self.assertFalse(us.refused_by_game(self.manifest(folder, None, raw=b'{"DalamudApiLevel": 15}'), self.game))
+
+    def test_what_cannot_be_read_is_not_taken_for_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertFalse(us.refused_by_game(os.path.join(folder, "missing.json"), self.game))
+            self.assertFalse(us.refused_by_game(self.manifest(folder, None, raw=b"not json"), self.game))
+            self.assertFalse(us.refused_by_game(self.manifest(folder, None, raw=b"[]"), self.game))
+            older = self.manifest(folder, "2026.11.03.0000.0000")
+            for game in (None, "", "unknown"):
+                self.assertFalse(us.refused_by_game(older, game), game)
+
+    def test_a_byte_order_mark_does_not_hide_the_version(self):
+        with tempfile.TemporaryDirectory() as folder:
+            raw = b"\xef\xbb\xbf" + json.dumps({"ApplicableVersion": "2026.11.03.0000.0000"}).encode()
+            self.assertTrue(us.refused_by_game(self.manifest(folder, None, raw=raw), self.game))
+
+    def test_the_elapsed_time_of_a_process_is_read_in_every_shape(self):
+        self.assertEqual(5, us.elapsed_seconds("00:05"))
+        self.assertEqual(1522, us.elapsed_seconds("25:22"))
+        self.assertEqual(8722, us.elapsed_seconds("02:25:22"))
+        self.assertEqual(93784, us.elapsed_seconds("1-02:03:04"))
+
+    def test_only_game_windows_are_aged(self):
+        listing = "\n".join(["   02:25:22 " + self.WINDOW, "      25:22 " + self.NATIVE, "      00:01 " + self.SHELL,
+                             " 3-00:00:00 /usr/sbin/cfprefsd agent", ""])
+        self.assertEqual([8722, 1522], us.game_ages(listing))
+        self.assertEqual([], us.game_ages(""))
+
+    def test_a_window_from_before_the_version_file_was_written_counts_against(self):
+        self.assertTrue(us.all_started_since([8722, 8720], 54000))
+        self.assertFalse(us.all_started_since([8722, 60000], 54000))
+        self.assertFalse(us.all_started_since([54000], 54000))
+        self.assertFalse(us.all_started_since([53999], 54000))
+        self.assertTrue(us.all_started_since([53997], 54000))
+        self.assertFalse(us.all_started_since([], 54000))
+
+    def placed(self, installed="2026.11.03.0000.0000", waiting=None, ages=("02:25:22", "02:25:20"), since_patch=54000, by_hand=False,
+               hold=False, through=None):
+        """(what was installed, the log, the state) for a waiting build while the game runs."""
+        with tempfile.TemporaryDirectory() as root:
+            install_dir, dest = os.path.join(root, "install"), os.path.join(root, "build")
+            os.mkdir(install_dir), os.mkdir(dest)
+            self.manifest(install_dir, installed)
+            self.manifest(dest, waiting or self.game)
+            plugin = {"name": "P", "manifest": "P.json", "install_dir": install_dir, "upstream": "someone/P"}
+            st = {"pending_install": {"dest": dest, "upstream": "u" * 40, "sha": "s" * 40}, "installed_sha": "old"}
+            if hold:
+                st["hold"] = {"until": "2999-01-01T00:00:00", "game_version": self.game, "reason": None, "note": None}
+            done, logged = [], []
+            now = time.time()
+            with patched(game_running=lambda: True, game_version=lambda: self.game,
+                         game_listing=lambda: "\n".join(f"   {age} {self.WINDOW}" for age in ages),
+                         version_written=lambda: now - since_patch, install=lambda plugin, dest: done.append(dest),
+                         sync_clone=lambda plugin, sha: "clone synced", log=logged.append, notify=lambda *a: None,
+                         set_attention=lambda *a: None):
+                if by_hand:
+                    us.finish_install(plugin, st, st["pending_install"], while_running=True)
+                elif through == "sync":
+                    us.sync_one(plugin, {"P": st})
+                else:
+                    us.place_waiting(plugin, {"P": st})
+            return [os.path.basename(path) for path in done], logged, st
+
+    def test_a_waiting_build_goes_in_at_once_while_the_game_refuses_the_installed_one(self):
+        for through in (None, "sync"):
+            installed, logged, st = self.placed(through=through)
+            self.assertEqual(["build"], installed, through)
+            self.assertEqual("s" * 40, st["installed_sha"])
+            self.assertNotIn("pending_install", st)
+            self.assertIn("in place of a build this game version refuses; /helper overlays fix loads it", logged[0])
+
+    def test_it_waits_while_the_game_can_have_the_installed_build_loaded(self):
+        for applicable in ("2026.11.25.0000.0000", "any"):
+            installed, logged, st = self.placed(installed=applicable)
+            self.assertEqual(([], []), (installed, logged), applicable)
+            self.assertIn("pending_install", st)
+        installed, logged, st = self.placed(installed="2026.11.25.0000.0000", through="sync")
+        self.assertEqual([], installed)
+        self.assertIn("waiting for the game to close", logged[0])
+
+    def test_it_waits_while_a_window_from_before_the_patch_is_open(self):
+        installed, logged, st = self.placed(ages=("02:25:22", "16:00:00"))
+        self.assertEqual(([], []), (installed, logged))
+        self.assertIn("pending_install", st)
+        installed, logged, st = self.placed(ages=("02:25:22", "16:00:00"), through="sync")
+        self.assertEqual([], installed)
+        self.assertIn("waiting for the game to close", logged[0])
+        self.assertIn("pending_install", st)
+
+    def test_it_waits_when_the_waiting_build_would_be_refused_too(self):
+        installed, logged, st = self.placed(waiting="2026.11.03.0000.0000")
+        self.assertEqual(([], []), (installed, logged))
+
+    def test_it_waits_when_the_windows_cannot_be_told(self):
+        installed, logged, st = self.placed(ages=())
+        self.assertEqual(([], []), (installed, logged))
+        installed, logged, st = self.placed(ages=("soon",))
+        self.assertEqual(([], []), (installed, logged))
+
+    def test_a_hold_keeps_a_refused_build_in_place(self):
+        installed, logged, st = self.placed(hold=True)
+        self.assertEqual(([], []), (installed, logged))
+        self.assertIn("pending_install", st)
+
+    def test_a_build_placed_by_hand_says_how_to_load_it_in_the_windows_that_are_open(self):
+        installed, logged, st = self.placed(by_hand=True)
+        self.assertEqual(["build"], installed)
+        self.assertIn("/helper overlays fix loads it", logged[0])
+        for old_window_or_loadable in ({"ages": ("16:00:00",)}, {"installed": "any"}):
+            installed, logged, st = self.placed(by_hand=True, **old_window_or_loadable)
+            self.assertEqual(["build"], installed)
+            self.assertIn("it loads when the plugin is switched off and on", logged[0])
+
+    def test_with_the_game_closed_it_is_placed_as_before_and_no_window_is_looked_for(self):
+        with tempfile.TemporaryDirectory() as root:
+            dest = os.path.join(root, "build")
+            os.mkdir(dest)
+            self.manifest(dest, self.game)
+            self.manifest(root, "2026.11.03.0000.0000")
+            plugin = {"name": "P", "manifest": "P.json", "install_dir": root}
+            st = {"pending_install": {"dest": dest, "upstream": "u" * 40, "sha": "s" * 40}}
+            asked, done, logged = [], [], []
+
+            def listing():
+                asked.append("listing")
+                return ""
+            with patched(game_running=lambda: False, game_version=lambda: self.game, game_listing=listing, version_written=lambda: 0.0,
+                         install=lambda plugin, dest: done.append(os.path.basename(dest)), sync_clone=lambda plugin, sha: "clone synced",
+                         log=logged.append, notify=lambda *a: None, set_attention=lambda *a: None):
+                us.finish_install(plugin, st, st["pending_install"])
+            self.assertEqual(["build"], done)
+            self.assertIn("loads at the next launch", logged[0])
+            self.assertEqual([], asked)
+
+
 class PlaceWaiting(unittest.TestCase):
     plugin = {"name": "P", "manifest": "P.json", "install_dir": "/nonexistent/install"}
     pending = {"dest": "/nonexistent/build", "upstream": "u" * 40, "sha": "s" * 40}
@@ -357,7 +520,8 @@ class PlaceWaiting(unittest.TestCase):
     def placed(self, state, running):
         calls = []
         with patched(finish_install=lambda plugin, st, pending: calls.append((plugin["name"], st, pending)),
-                     game_running=lambda: running):
+                     game_running=lambda: running, game_version=lambda: "2026.11.25.0000.0000", game_listing=lambda: "",
+                     version_written=lambda: 0.0):
             us.place_waiting(self.plugin, state)
         return calls
 

@@ -247,6 +247,75 @@ def clone_is_clean(status_short, unpushed):
     return status_short.strip() == "" and unpushed == 0
 
 
+def version_key(text):
+    """A game version such as 2026.11.25.0000.0000 as numbers to compare; None for "any" and for what is not one."""
+    parts = str(text or "").strip().split(".")
+    if len(parts) != 5 or not all(part.isascii() and part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def refused_by_game(manifest_path, game):
+    """Whether Dalamud refuses the installed build outright: its manifest names a game version older than the one
+    installed. Such a build is loaded in no game window, so the build that replaces it need not wait for the game to
+    close."""
+    try:
+        applicable = json.loads(text_of(manifest_path)).get("ApplicableVersion")
+    except (OSError, ValueError, AttributeError):
+        return False
+    built_for, runs = version_key(applicable), version_key(game)
+    return built_for is not None and runs is not None and built_for < runs
+
+
+def refused_swap(plugin, dest):
+    """Whether the build in `dest` loads on this game version while the installed one is refused."""
+    game = game_version()
+    return (refused_by_game(os.path.join(plugin["install_dir"], plugin["manifest"]), game)
+            and not refused_by_game(os.path.join(dest, plugin["manifest"]), game))
+
+
+def elapsed_seconds(etime):
+    """`ps`'s elapsed time, [[days-]hours:]minutes:seconds, in seconds."""
+    days, _, clock = etime.rpartition("-")
+    fields = [int(field) for field in clock.split(":")]
+    return int(days or 0) * 86400 + sum(value * 60 ** place for place, value in enumerate(reversed(fields)))
+
+
+def game_ages(listing):
+    """How long each game window has been running, from a `ps -Ao etime=,command=` listing."""
+    ages = []
+    for line in listing.splitlines():
+        etime, _, command = line.strip().partition(" ")
+        path = portwatch.wine_exe_path(command.strip())
+        if path and path.endswith(("\\ffxiv_dx11.exe", "/ffxiv_dx11.exe")):
+            ages.append(elapsed_seconds(etime))
+    return ages
+
+
+def all_started_since(ages, since_written, slack=2):
+    """Whether every game window was started after the game's version file was last written. Dalamud judges a plugin
+    by the game version its window started with, so a window from before a patch still has the old build loaded.
+    `ps` gives whole seconds, hence the slack."""
+    return bool(ages) and all(age < since_written - slack for age in ages)
+
+
+def game_listing():
+    return subprocess.run(["ps", "-Ao", "etime=,command="], capture_output=True, text=True).stdout
+
+
+def version_written():
+    return os.path.getmtime(GAME_VER)
+
+
+def placeable_while_running(plugin, dest):
+    """Whether a waiting build may go in while the game runs: it replaces a build no open window can have loaded.
+    What cannot be read counts as no."""
+    try:
+        return refused_swap(plugin, dest) and all_started_since(game_ages(game_listing()), time.time() - version_written())
+    except (OSError, ValueError):
+        return False
+
+
 def waiting_build_present(dest, manifest):
     """Whether a queued build is still on disk; one queued by an older version sits in a temp folder the system clears."""
     return os.path.isfile(os.path.join(dest, manifest))
@@ -459,7 +528,7 @@ def snapshot_logs(state, running=None, log_dir=LOG_DIR, archive=LOG_ARCHIVE, kee
 
 def game_version():
     try:
-        return open(GAME_VER).read().strip() or None
+        return text_of(GAME_VER).strip() or None
     except OSError:
         return None
 
@@ -1020,9 +1089,12 @@ def build_and_queue(plugin, st, head):
 
 
 def place_waiting(plugin, state, running=None):
-    """Install a plugin's waiting build when the game is closed and no hold stands; the sync pass does everything else."""
+    """Install a plugin's waiting build when no hold stands and the game is closed, or runs with an installed build it
+    refuses; the sync pass does everything else."""
     st = state.get(plugin["name"]) or {}
-    if st.get("pending_install") and not st.get("hold") and not (game_running() if running is None else running):
+    if not st.get("pending_install") or st.get("hold"):
+        return
+    if not (game_running() if running is None else running) or placeable_while_running(plugin, st["pending_install"]["dest"]):
         finish_install(plugin, st, st["pending_install"])
 
 
@@ -1061,7 +1133,9 @@ def finish_install(plugin, st, pending, while_running=False):
             f"next takes up this plugin, and a build asked for with --build has to be asked for again")
         return
     running = game_running()
-    if running and not while_running:
+    # nothing has a refused build loaded, and without its replacement the plugin stays off until the game is closed
+    refused = running and placeable_while_running(plugin, pending["dest"])
+    if running and not while_running and not refused:
         log(f"{name}: build {pending['sha'][:7]} ready; waiting for the game to close before installing")
         return
     install(plugin, pending["dest"])
@@ -1081,7 +1155,9 @@ def finish_install(plugin, st, pending, while_running=False):
     st.pop("failed_branch", None)
     st.pop("note", None)
     set_attention(name, None)
-    when = "while the game runs; it loads when the plugin is switched off and on" if running else "loads at the next launch"
+    when = ("while the game runs, in place of a build this game version refuses; /helper overlays fix loads it in each game window"
+            if refused else "while the game runs; it loads when the plugin is switched off and on" if running
+            else "loads at the next launch")
     log(f"{name}: installed build {pending['sha'][:7]} (upstream {pending['upstream'][:7]}), {when}; {note}")
     notify(f"{name} updated", f"Build {pending['sha'][:7]} on upstream {pending['upstream'][:7]}; {when}. {note}.")
     remove_placed(pending["dest"], plugin["manifest"])
