@@ -1099,17 +1099,28 @@ class AttentionNotes(unittest.TestCase):
         att = importlib.util.module_from_spec(spec); spec.loader.exec_module(att)
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "attention.txt")
-            self.assertTrue(att.set_attention("Boot", "a boot wedged on a black screen at 10:02; capture wedge-sample-100200.txt", path))
-            self.assertTrue(att.set_attention("IINACT", "the parser stalled at 10:05", path))
-            self.assertTrue(att.set_attention("Boot", "a boot wedged on a black screen at 10:09", path))
+            self.assertTrue(att.set_attention("Boot", "a boot wedged on a black screen on Sep 29 at 10:02 AM; capture wedge-sample-100200.txt", path))
+            self.assertTrue(att.set_attention("IINACT", "the parser stalled on Sep 29 at 10:05 AM", path))
+            self.assertTrue(att.set_attention("Boot", "a boot wedged on a black screen on Sep 29 at 10:09 AM", path))
             with open(path) as f:
-                self.assertEqual(["IINACT: the parser stalled at 10:05", "Boot: a boot wedged on a black screen at 10:09"], f.read().splitlines())
+                self.assertEqual(["IINACT: the parser stalled on Sep 29 at 10:05 AM", "Boot: a boot wedged on a black screen on Sep 29 at 10:09 AM"], f.read().splitlines())
             att.set_attention("IINACT", None, path); att.set_attention("Boot", None, path)
             self.assertFalse(os.path.exists(path))
         when = datetime.datetime(2026, 9, 29, 10, 2)
-        self.assertEqual("a boot wedged on a black screen at 10:02; capture wedge-sample-100200.txt",
+        self.assertEqual("a boot wedged on a black screen on Sep 29 at 10:02 AM; capture wedge-sample-100200.txt",
                          att.event_note("a boot wedged on a black screen", "/x/wedge-sample-100200.txt", when))
-        self.assertEqual("the parser stalled at 10:02", att.event_note("the parser stalled", None, when))
+        self.assertEqual("the parser stalled on Sep 29 at 10:02 AM", att.event_note("the parser stalled", None, when))
+        # the form XIV Helper uses for a kept moment: the date, a twelve-hour clock, no leading zeros but the minutes'
+        for (hour, minute), said in {(0, 0): "12:00 AM", (0, 5): "12:05 AM", (9, 7): "9:07 AM", (12, 0): "12:00 PM", (14, 5): "2:05 PM", (23, 59): "11:59 PM"}.items():
+            self.assertEqual(f"Dec 3 at {said}", att.kept(datetime.datetime(2026, 12, 3, hour, minute)))
+        self.assertEqual("Jan 1 at 12:00 AM", att.kept(datetime.datetime(2027, 1, 1)))
+        # a standing state says when it was noted, so the moment is not read as part of the state
+        self.assertEqual("the review has waited 7 days (noted Sep 29 at 10:02 AM)", att.event_note("the review has waited 7 days", None, when, noted=True))
+        self.assertEqual("2 settings differ (noted Sep 29 at 10:02 AM); capture x.txt", att.event_note("2 settings differ", "/y/x.txt", when, noted=True))
+        # left without a time, a note takes this moment's
+        self.assertRegex(att.event_note("the parser stalled"), r"^the parser stalled on [A-Z][a-z]{2} \d{1,2} at \d{1,2}:\d\d [AP]M$")
+        before = datetime.datetime.now().replace(second=0, microsecond=0)
+        self.assertIn(att.event_note("x")[len("x on "):], {att.kept(before), att.kept(before + datetime.timedelta(minutes=1))})
 
 
 class SolverCheck(unittest.TestCase):

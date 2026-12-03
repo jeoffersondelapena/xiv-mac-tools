@@ -754,7 +754,7 @@ class PolicyNotes(unittest.TestCase):
         watch.tick(1000.0, games=self.GAME)
         self.assertEqual(1, len(notes))
         self.assertEqual("RSRUpdate", notes[0][0])
-        self.assertIn(self.LEAD + "; to review: 1 setting added (X) at ", notes[0][1])
+        self.assertIn(self.LEAD + "; to review: 1 setting added (X) (noted ", notes[0][1])
         watch.tick(1003.0, games=self.GAME)
         self.assertEqual((1, [("7.5.8.2", "7.5.8.3")]), (len(notes), asked))
         self.judge(policy, "7.5.8.3")
@@ -811,9 +811,9 @@ class PolicyNotes(unittest.TestCase):
         watch.tick(1000.0, games=self.GAME)
         os.mkdir(os.path.join(folder, "7.5.8.4"))
         watch.tick(2000.0, games=self.GAME)
-        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.2; to review: 1 setting added (X) at ", notes[-1][1])
+        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.2; to review: 1 setting added (X) (noted ", notes[-1][1])
         watch.tick(2000.0 + pw.COMPARE_GRACE, games=self.GAME)
-        self.assertIn("to review: 1 setting added (X); the newest release could not be compared (offline) at ", notes[-1][1])
+        self.assertIn("to review: 1 setting added (X); the newest release could not be compared (offline) (noted ", notes[-1][1])
         self.assertTrue(all(note for _, note in notes))
 
     def test_a_weekly_note_stays_while_a_newer_release_cannot_be_compared(self):
@@ -851,7 +851,10 @@ class PolicyNotes(unittest.TestCase):
         self.assertEqual(["state.json"], os.listdir(os.path.dirname(state)))
         make().tick(1000.0 + pw.REVIEW_AFTER, games=[])
         first = notes[-1][1]
-        self.assertIn("has waited 7 days at ", first)
+        self.assertIn("has waited 7 days (noted ", first)
+        # the moment is the one the note was first worded at, not the one it is shown at
+        import attention
+        self.assertTrue(first.endswith(f"(noted {attention.kept(datetime.datetime.fromtimestamp(1000.0 + pw.REVIEW_AFTER))})"), first)
         make().tick(1000.0 + pw.REVIEW_AFTER + 7200, games=[])
         self.assertEqual((first, 1), (notes[-1][1], len(asked)))
 
@@ -1005,7 +1008,7 @@ class PolicyNotes(unittest.TestCase):
         os.mkdir(os.path.join(folder, "7.5.8.4"))
         waiting.pop()()
         watch.tick(1004.0, games=self.GAME)
-        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.2; to review: 1 setting added (X) at ", notes[-1][1])
+        self.assertIn("7.5.8.4 is installed but the policy was judged on 7.5.8.2; to review: 1 setting added (X) (noted ", notes[-1][1])
         self.assertEqual("7.5.8.3", watch.state["verdict"]["newest"])
         waiting.pop()()
         watch.tick(1008.0, games=self.GAME)
@@ -1014,7 +1017,7 @@ class PolicyNotes(unittest.TestCase):
         watch.tick(1008.0 + pw.COMPARE_GRACE, games=self.GAME)
         waiting.pop()()
         watch.tick(1012.0 + pw.COMPARE_GRACE, games=self.GAME)
-        self.assertIn("to review: 1 setting added (X); the newest release could not be compared (no source tag yet) at ", notes[-1][1])
+        self.assertIn("to review: 1 setting added (X); the newest release could not be compared (no source tag yet) (noted ", notes[-1][1])
 
     def test_a_note_that_could_not_be_written_is_tried_again_until_it_is(self):
         make, notes, asked, _, _, _, said = self.update_watch("7.5.8.2", ["7.5.8.3"], [("changed", "1 setting added (X)")])
@@ -1107,15 +1110,15 @@ class PolicyNotes(unittest.TestCase):
         watch.tick(1008.0, games=self.GAME)
         drift = [w for w in written if w[0] == "RSR"]
         self.assertEqual(1, len(drift))
-        self.assertIn("2 Rotation Solver Reborn setting(s) differ from the policy at ", drift[0][1])
+        self.assertIn("2 Rotation Solver Reborn setting(s) differ from the policy (noted ", drift[0][1])
 
     def test_notes_are_swapped_in_whole_and_the_other_sources_keep_theirs(self):
         import attention
         path = os.path.join(tempfile.mkdtemp(), "attention.txt")
-        self.assertTrue(attention.set_attention("Boot", "a boot wedged at 10:02", path))
-        self.assertTrue(attention.set_attention("RSRUpdate", "a review waits at 10:03", path))
+        self.assertTrue(attention.set_attention("Boot", "a boot wedged on Dec 3 at 10:02 AM", path))
+        self.assertTrue(attention.set_attention("RSRUpdate", "a review waits (noted Dec 3 at 10:03 AM)", path))
         with open(path) as f:
-            self.assertEqual("Boot: a boot wedged at 10:02\nRSRUpdate: a review waits at 10:03\n", f.read())
+            self.assertEqual("Boot: a boot wedged on Dec 3 at 10:02 AM\nRSRUpdate: a review waits (noted Dec 3 at 10:03 AM)\n", f.read())
         self.assertTrue(attention.set_attention("Boot", None, path))
         self.assertEqual(["attention.txt"], os.listdir(os.path.dirname(path)))
         self.assertTrue(attention.set_attention("RSRUpdate", None, path))
@@ -1212,11 +1215,11 @@ class PolicyNotes(unittest.TestCase):
         watch.tick(5000.0, games=[])
         self.assertEqual({"7.5.8.3": 5000.0}, watch.state["seen"])
         self.assertEqual(1, len(asked))
-        self.assertIn("to review: 1 setting added (X) at ", notes[-1][1])
+        self.assertIn("to review: 1 setting added (X) (noted ", notes[-1][1])
         watch.state["noted_at"] = 1e300
         watch.shown = False
         watch.tick(5004.0, games=[])
-        self.assertIn("to review: 1 setting added (X) at ", notes[-1][1])
+        self.assertIn("to review: 1 setting added (X) (noted ", notes[-1][1])
 
     def test_a_comparison_that_raises_still_comes_back_as_a_failed_verdict(self):
         make, notes, asked, _, _, state, _ = self.update_watch("7.5.8.2", ["7.5.8.3"], [("none", None)])
@@ -1558,7 +1561,7 @@ class StuckClosing(unittest.TestCase):
     def test_only_a_stuck_window_that_could_not_be_ended_leaves_a_note(self):
         self.assertIsNone(pw.exit_note(125.0, True, "/tmp/exit-stuck-101500-7.txt"))
         self.assertRegex(pw.exit_note(125.0, False, "/tmp/exit-stuck-101500-7.txt"),
-                         r"^a game window was stuck closing for 125 s and could not be ended at \d\d:\d\d; capture exit-stuck-101500-7\.txt$")
+                         r"^a game window was stuck closing for 125 s and could not be ended on [A-Z][a-z]{2} \d{1,2} at \d{1,2}:\d\d [AP]M; capture exit-stuck-101500-7\.txt$")
 
     def test_a_process_is_ended_and_then_no_longer_alive(self):
         import subprocess

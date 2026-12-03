@@ -1,5 +1,5 @@
 """The watchers' notes to the player: one line per source in XIV Helper's attention file, which the plugin
-reads at login and repeats in chat while a note stands. Wording: "<source>: <what happened> at <time>; <capture>"."""
+reads at login and repeats in chat while a note stands. Wording: "<source>: <what happened> on <date> at <time>; <capture>", the moment in the form the plugin uses itself."""
 import datetime, os
 
 BASE = os.path.expanduser("~/Library/Application Support/XIV on Mac")
@@ -35,7 +35,18 @@ def set_attention(source, note, path=ATTENTION):
         return False
 
 
-def event_note(what, capture=None, when=None):
-    """'<what> at HH:MM; capture <file>' — the shared shape for a watcher's event."""
-    stamp = (when or datetime.datetime.now()).strftime("%H:%M")
-    return f"{what} at {stamp}" + (f"; capture {os.path.basename(capture)}" if capture else "")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def kept(when):
+    """A moment as XIV Helper words one in a note (its Moment.Kept): 'Dec 3 at 2:05 PM'. The date is there because a
+    note is read on a later day too; the month names are spelled here so that no locale changes them."""
+    return f"{MONTHS[when.month - 1]} {when.day} at {when.hour % 12 or 12}:{when.minute:02d} {'AM' if when.hour < 12 else 'PM'}"
+
+
+def event_note(what, capture=None, when=None, noted=False):
+    """'<what> on Dec 3 at 2:05 PM; capture <file>': the shared shape for a watcher's event. A note that tells a
+    standing state takes noted=True, '<what> (noted Dec 3 at 2:05 PM)': "has waited 7 days on Dec 3" would read
+    as if the waiting were that day's."""
+    at = kept(when or datetime.datetime.now())
+    return (f"{what} (noted {at})" if noted else f"{what} on {at}") + (f"; capture {os.path.basename(capture)}" if capture else "")

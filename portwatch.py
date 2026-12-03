@@ -1574,7 +1574,7 @@ class PolicyWatch:
         for line in report.splitlines():
             if line.startswith("DEFAULTS: not audited"):
                 self.say("RSR defaults: " + line[len("DEFAULTS: "):])
-        payload = event_note(note) if note else None
+        payload = event_note(note, noted=True) if note else None
         self.drift_unwritten = None if self.tell("RSR", payload) else (payload,)
 
     def compare(self, judged, newest):
@@ -1721,7 +1721,7 @@ class PolicyWatch:
                 state["noted"], state["noted_at"] = note, now
         if state != self.state:
             self.commit(state)
-        if note != self.shown and self.tell("RSRUpdate", event_note(note, when=clock(min(state.get("noted_at", now), now), None)) if note else None):
+        if note != self.shown and self.tell("RSRUpdate", event_note(note, when=clock(min(state.get("noted_at", now), now), None), noted=True) if note else None):
             self.shown = note
             self.say("RSR update: " + (note if note else "no review is waiting"))
         failure = self.state.get("failure")
