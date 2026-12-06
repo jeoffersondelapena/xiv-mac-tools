@@ -108,6 +108,9 @@ PLUGINS = [
     {"name": "ICE", "fork": "jeoffersondelapena/Ices-Cosmic-Exploration", "upstream": "LeontopodiumNivale14/Ices-Cosmic-Exploration", "upstream_branch": "Main-Branch",
      "clone": os.path.expanduser("~/Projects/ice-fork"), "branch": "patches",
      "install_dir": os.path.expanduser("~/Projects/ice-fork/ICE/bin/Release"), "manifest": "ICE.json"},
+    {"name": "PvpStats", "fork": "jeoffersondelapena/PvpStats", "upstream": "wrath16/PvpStats", "upstream_branch": "master",
+     "clone": os.path.expanduser("~/Projects/pvpstats-fork"), "branch": "patches",
+     "install_dir": os.path.expanduser("~/Projects/pvpstats-fork/PvpStats/bin/Release"), "manifest": "PvpStats.json"},
 ]
 
 
