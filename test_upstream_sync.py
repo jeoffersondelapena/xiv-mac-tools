@@ -202,9 +202,9 @@ class BuildAndQueue(unittest.TestCase):
                     f.write(commit + "\n")
         return write
 
-    def queue(self, root, download, bad=()):
+    def queue(self, root, download, bad=(), st=None):
         """What a build left behind: (state, builds handed on for install, the error raised, the queue's folders)."""
-        st, placed, error = {}, [], None
+        st, placed, error = {} if st is None else st, [], None
         with patched(PENDING=root, dispatch_and_wait=lambda plugin: ("success", 7),
                      download_artifact=lambda plugin, run_id, dest: download(dest),
                      verify_hashes=lambda sums, read: list(bad), local_api_level=lambda: 15, branch_head=lambda plugin: "b" * 40,
@@ -225,6 +225,12 @@ class BuildAndQueue(unittest.TestCase):
             self.assertEqual(os.path.join(root, "P"), os.path.dirname(dest))
             self.assertEqual([dest], folders)
             self.assertEqual([st["pending_install"]], placed)
+
+    def test_a_checked_build_after_runs_no_runner_took_ends_the_count_and_the_note(self):
+        with tempfile.TemporaryDirectory() as root:
+            st, placed, error, folders = self.queue(root, self.build(), st={"no_runner": 6, "note": "no GitHub runner took it"})
+            self.assertIsNone(error)
+            self.assertEqual((None, None), (st.get("no_runner"), st.get("note")))
 
     def test_a_build_that_fails_its_hash_list_is_removed_and_noted(self):
         with tempfile.TemporaryDirectory() as root:
@@ -276,6 +282,144 @@ class BuildAndQueue(unittest.TestCase):
             self.assertNotIn("pending_install", st)
             self.assertEqual("u" * 40, st["failed_upstream"])
             self.assertIn("names no Dalamud API level", st["note"])
+
+
+class NoRunner(unittest.TestCase):
+    plugin = {"name": "P", "manifest": "P.json", "fork": "someone/P", "branch": "patches", "upstream": "up/P"}
+    unclaimed = [{"runner_id": 0, "runner_name": "", "steps": [], "status": "completed", "conclusion": "cancelled"}]
+    queued = [{"runner_id": 0, "runner_name": "", "steps": [], "status": "queued", "conclusion": None}]
+    ran = [{"runner_id": 5, "runner_name": "GitHub Actions 5", "steps": [{"name": "Rebase onto upstream"}],
+            "status": "completed", "conclusion": "failure"}]
+
+    def build(self, st, jobs, result=("failure", 9), cancel_fails=False):
+        """(what build_and_queue returned, notes shown, run ids whose jobs were read, run ids cancelled, log lines)."""
+        notes, read, cancelled, lines = [], [], [], []
+
+        def read_jobs(plugin, run_id):
+            read.append(run_id)
+            if isinstance(jobs, Exception):
+                raise jobs
+            return jobs
+
+        def sh(args, **kw):
+            if cancel_fails:
+                raise RuntimeError("gh: offline")
+            cancelled.append(args[3])
+            return ""
+        with patched(dispatch_and_wait=lambda plugin: result, run_jobs=read_jobs, sh=sh, branch_head=lambda plugin: "b" * 40,
+                     log=lines.append, notify=lambda *a: None, set_attention=lambda source, note: notes.append(note)):
+            returned = us.build_and_queue(self.plugin, st, "u" * 40)
+        return returned, notes, read, cancelled, lines
+
+    def test_a_by_hand_build_of_a_synced_head_that_no_runner_took_is_tried_again(self):
+        st = {"synced_upstream": "u" * 40}
+        self.assertFalse(us.needs_sync(st, "u" * 40, 15, "b" * 40))
+        returned, notes = self.build(st, self.unclaimed)[:2]
+        self.assertEqual((us.NO_RUNNER, []), (returned, notes))
+        self.assertNotIn("failed_upstream", st)
+        self.assertNotIn("note", st)
+        self.assertEqual(1, st["no_runner"])
+        self.assertTrue(us.needs_sync(st, "u" * 40, 15, "b" * 40))
+
+    def test_an_api_retry_that_no_runner_took_is_tried_again_at_the_next_look(self):
+        note = "an upstream build for Dalamud API 15 is waiting; this Mac runs API 14"
+        state = {"P": {"failed_upstream": "u" * 40, "failed_branch": "b" * 40, "failed_api_level": 14, "note": note}}
+        with patched(upstream_head=lambda plugin: "u" * 40, branch_head=lambda plugin: "b" * 40, local_api_level=lambda: 15,
+                     dispatch_and_wait=lambda plugin: ("failure", 9), run_jobs=lambda plugin, run_id: self.unclaimed,
+                     log=lambda line: None, notify=lambda *a: None, set_attention=lambda *a: None):
+            self.assertEqual(us.NO_RUNNER, us.sync_one(self.plugin, state))
+        st = state["P"]
+        self.assertEqual(("u" * 40, "b" * 40, note), (st["failed_upstream"], st["failed_branch"], st["note"]))
+        self.assertTrue(us.needs_sync(st, "u" * 40, 15, "b" * 40))
+
+    def test_misses_in_a_row_keep_the_note_until_the_limit_and_a_run_that_ran_ends_the_count(self):
+        st = {"note": "earlier"}
+        for _ in range(us.NO_RUNNER_NOTE_AFTER - 1):
+            self.assertEqual((us.NO_RUNNER, []), self.build(st, self.unclaimed)[:2])
+            self.assertEqual("earlier", st["note"])
+        self.assertEqual(1, len(self.build(st, self.unclaimed)[1]))
+        self.assertIn("no GitHub runner", st["note"])
+        self.assertIsNone(self.build(st, self.ran)[0])
+        self.assertNotIn("no_runner", st)
+        self.assertIn("needs a hand", st["note"])
+        self.assertFalse(us.needs_sync(st, "u" * 40, 15, "b" * 40))
+
+    def test_a_run_that_did_not_start_or_could_not_be_seen_is_a_miss(self):
+        cases = {"cancelled": (self.unclaimed, ("failure", 9)), "still queued at the timeout": (self.queued, ("timeout", 9)),
+                 "a dependent job skipped": (self.unclaimed + [{"runner_id": 0, "steps": [], "conclusion": "skipped"}], ("failure", 9)),
+                 "jobs unreadable": (RuntimeError("gh: offline"), ("failure", 9))}
+        for case, (jobs, result) in cases.items():
+            st = {}
+            returned, notes, read = self.build(st, jobs, result)[:3]
+            self.assertEqual((us.NO_RUNNER, [9]), (returned, read), case)
+            self.assertEqual((1, None), (st["no_runner"], st.get("failed_upstream")), case)
+
+    def test_a_run_that_never_showed_is_a_miss_without_asking_for_its_jobs(self):
+        st = {"no_runner": us.NO_RUNNER_NOTE_AFTER - 1}
+        returned, notes, read, cancelled, lines = self.build(st, self.unclaimed, ("timeout", None))
+        self.assertEqual((us.NO_RUNNER, [], []), (returned, read, cancelled))
+        self.assertNotIn("None", st["note"])
+        self.assertIn("never showed", st["note"])
+
+    def test_a_run_still_queued_at_the_timeout_is_cancelled_and_one_that_ended_is_not(self):
+        self.assertEqual(["9"], self.build({}, self.queued, ("timeout", 9))[3])
+        self.assertEqual([], self.build({}, self.unclaimed, ("failure", 9))[3])
+        st = {}
+        returned, notes, read, cancelled, lines = self.build(st, self.queued, ("timeout", 9), cancel_fails=True)
+        self.assertEqual((us.NO_RUNNER, 1), (returned, st["no_runner"]))
+        self.assertTrue(any("could not be cancelled" in line for line in lines))
+
+    def test_a_run_the_fork_has_to_fix_is_its_failure(self):
+        cases = {"ran": self.ran, "one job ran": self.unclaimed + self.ran,
+                 "steps without a runner id": [{"runner_id": 0, "steps": [{"name": "Set up job"}], "status": "completed", "conclusion": "cancelled"}],
+                 "a runner without steps": [{"runner_id": 5, "steps": [], "status": "completed", "conclusion": "cancelled"}],
+                 "no jobs": [], "only skipped": [{"runner_id": 0, "steps": [], "conclusion": "skipped"}],
+                 "refused, not cancelled": [{"runner_id": 0, "steps": [], "status": "completed", "conclusion": "failure"}]}
+        for case, jobs in cases.items():
+            st = {"no_runner": 2}
+            self.assertIsNone(self.build(st, jobs)[0], case)
+            self.assertEqual("u" * 40, st["failed_upstream"], case)
+            self.assertIn("needs a hand", st["note"], case)
+            self.assertNotIn("no_runner", st, case)
+
+    def test_a_download_that_fails_after_misses_keeps_them_and_the_retry(self):
+        st = {"failed_upstream": "u" * 40, "failed_branch": "b" * 40, "no_runner": 6, "note": "no GitHub runner took it"}
+
+        def broken(plugin, run_id, dest):
+            raise RuntimeError("download cut short")
+        with tempfile.TemporaryDirectory() as root, \
+                patched(PENDING=root, dispatch_and_wait=lambda plugin: ("success", 7), download_artifact=broken,
+                        log=lambda line: None, notify=lambda *a: None, set_attention=lambda *a: None):
+            with self.assertRaises(RuntimeError):
+                us.build_and_queue(self.plugin, st, "u" * 40)
+        self.assertEqual(6, st["no_runner"])
+        self.assertTrue(us.needs_sync(st, "u" * 40, 15, "b" * 40))
+
+    def test_after_one_fork_missed_the_others_wait_and_the_one_missing_most_goes_last(self):
+        plugins = [dict(self.plugin, name=n) for n in ("A", "B", "C", "D")]
+        state = {"A": {"no_runner": 4}, "C": {"pending_install": {"dest": "d"}}}
+        built, placed, lines = [], [], []
+
+        def build_and_queue(plugin, st, head):
+            built.append(plugin["name"])
+            return us.NO_RUNNER
+        with patched(PLUGINS=plugins, build_and_queue=build_and_queue, save_state=lambda state: None,
+                     finish_install=lambda plugin, st, pending: placed.append(plugin["name"]),
+                     upstream_head=lambda plugin: "u" * 40, branch_head=lambda plugin: "b" * 40, local_api_level=lambda: 15,
+                     log=lines.append):
+            us.sync_forks(state)
+        self.assertEqual((["B"], ["C"]), (built, placed))
+        left = [name for name in "ABCD" if any(line.startswith(f"{name}: left for the next look") for line in lines)]
+        self.assertEqual(["A", "D"], left)
+
+    def test_a_hold_restarts_the_count_but_keeps_the_retry(self):
+        for hold in (lambda st: us.start_hold(st, datetime.datetime(2026, 12, 7), "v"), us.end_hold):
+            st = {"no_runner": 7, "hold": {"until": "x"}}
+            hold(st)
+            self.assertEqual(1, st["no_runner"])
+            st = {"hold": {"until": "x"}}
+            hold(st)
+            self.assertNotIn("no_runner", st)
 
 
 class FinishInstall(unittest.TestCase):
@@ -1422,8 +1566,7 @@ class GearSkill(unittest.TestCase):
 
 
 class GameDetection(unittest.TestCase):
-    # the 2026-09-08 portwatch fix (a game XIV on Mac starts itself runs by its Unix path) was missing
-    # here, so on 2026-11-10 the lists were regenerated beside a running game
+    # the launcher can start the game by its Unix path (missed here until 2026-11-10)
     WIN = 'Z:\\\\Users\\\\x\\\\Library\\\\Application Support\\\\XIV on Mac\\\\ffxiv\\\\game\\\\ffxiv_dx11.exe //**sqex0003token'
     UNIX = '/Users/x/Library/Application Support/XIV on Mac/ffxiv/game/ffxiv_dx11.exe //**sqex0003token'
     HANDLER = 'Z:\\\\Users\\\\x\\\\Library\\\\Application Support\\\\XIV on Mac\\\\dalamud\\\\Hooks\\\\15.0.4.0\\\\DalamudCrashHandler.exe --process-handle=404 --log-directory=Z:\\\\x\\\\logs ffxiv_dx11.exe'

@@ -94,6 +94,8 @@ POLICIES = [
 ]
 TOOL_TIMEOUT = 40 * 60
 RUN_TIMEOUT = 25 * 60
+NO_RUNNER_NOTE_AFTER = 6
+NO_RUNNER = "no runner"
 
 PLUGINS = [
     {"name": "IINACT", "fork": "jeoffersondelapena/IINACT", "upstream": "marzent/IINACT", "upstream_branch": "main",
@@ -173,7 +175,10 @@ def game_running():
 
 def needs_sync(state, upstream_head, local_api_level=None, branch_head=None):
     """A new upstream head means work. A head that already failed is retried when the fork's branch has
-    been pushed since (a conflict resolved by hand) or, for an API mismatch, when this Mac's Dalamud changed."""
+    been pushed since (a conflict resolved by hand) or, for an API mismatch, when this Mac's Dalamud changed.
+    A run no runner took told nothing, so it is always tried again, a by-hand build of a synced head included."""
+    if state.get("no_runner"):
+        return True
     if upstream_head == state.get("synced_upstream"):
         return False
     if upstream_head == state.get("failed_upstream"):
@@ -407,6 +412,30 @@ def dispatch_and_wait(plugin):
                 return run["conclusion"], run_id
         time.sleep(30)
     return "timeout", run_id
+
+
+def cancel_run(plugin, run_id):
+    # left queued, it would start beside the next look's run once runners come back
+    try:
+        sh(["gh", "run", "cancel", str(run_id), "-R", plugin["fork"]])
+    except Exception as ex:
+        log(f"{plugin['name']}: run {run_id} could not be cancelled ({ex})")
+
+
+def run_jobs(plugin, run_id):
+    return json.loads(sh(["gh", "api", f"repos/{plugin['fork']}/actions/runs/{run_id}/jobs", "--jq", ".jobs"]))
+
+
+def unclaimed(job):
+    """Cancelled before a runner took it (GitHub gives up after about 15 minutes), or still queued at RUN_TIMEOUT."""
+    return (not job.get("runner_id") and not job.get("steps")
+            and (job.get("conclusion") == "cancelled" or job.get("status") in ("queued", "waiting", "pending")))
+
+
+def never_ran(jobs):
+    """The run then reads as failed, though nothing of the fork ran. No jobs at all (a broken workflow file), only
+    skipped ones, or a job refused for another reason (billing) is the fork's to fix."""
+    return any(unclaimed(job) for job in jobs) and all(unclaimed(job) or job.get("conclusion") == "skipped" for job in jobs)
 
 
 def download_artifact(plugin, run_id, dest):
@@ -981,7 +1010,14 @@ def start_hold(st, now, version, days=HOLD_DAYS, reason=None):
     """Park a fork's sync: no workflow runs and its note rests until the date passes or the game moves on."""
     st["hold"] = {"until": (now + datetime.timedelta(days=days)).isoformat(timespec="seconds"), "game_version": version,
                   "reason": reason, "note": st.pop("note", None)}
+    restart_misses(st)
     return st["hold"]
+
+
+def restart_misses(st):
+    """A miss still owed a retry keeps it, but the count toward the note starts again."""
+    if st.get("no_runner"):
+        st["no_runner"] = 1
 
 
 def hold_over(hold, now, version):
@@ -998,6 +1034,7 @@ def end_hold(st):
     st.pop("hold", None)
     st.pop("failed_upstream", None)
     st.pop("failed_branch", None)
+    restart_misses(st)
 
 
 def failure_over(st):
@@ -1015,7 +1052,7 @@ def reassert_notes(state):
     return notes
 
 
-def sync_one(plugin, state):
+def sync_one(plugin, state, runners_short=False):
     name = plugin["name"]
     st = state.setdefault(name, {})
     hold = st.get("hold")
@@ -1032,8 +1069,14 @@ def sync_one(plugin, state):
     head = upstream_head(plugin)
     if not needs_sync(st, head, local_api_level(), branch_head(plugin)):
         return
+    if runners_short:
+        log(f"{name}: left for the next look, since no GitHub runner took the fork's build before it")
+        return
     st.pop("failed_api_level", None)
-    log(f"{name}: upstream {plugin['upstream']} moved to {head[:7]}; running the fork's workflow")
+    if st.get("no_runner"):
+        log(f"{name}: no runner took the last run; running the fork's workflow again")
+    else:
+        log(f"{name}: upstream {plugin['upstream']} moved to {head[:7]}; running the fork's workflow")
     return build_and_queue(plugin, st, head)
 
 
@@ -1042,8 +1085,28 @@ def build_and_queue(plugin, st, head):
     name = plugin["name"]
     conclusion, run_id = dispatch_and_wait(plugin)
     if conclusion != "success":
+        if run_id is None:
+            missed = True
+        else:
+            try:
+                missed = never_ran(run_jobs(plugin, run_id))
+            except Exception as ex:
+                log(f"{name}: the jobs of run {run_id} could not be read ({ex}); taken as a run that did not start")
+                missed = True
+        if missed:
+            # the failure and note from before still stand: this run says nothing about the fork
+            misses = st.get("no_runner", 0) + 1
+            st["no_runner"] = misses
+            if conclusion == "timeout" and run_id is not None:
+                cancel_run(plugin, run_id)
+            what = f"run {run_id}" if run_id is not None else "a run that never showed on GitHub"
+            log(f"{name}: no GitHub runner took {what} ({misses} in a row); the next hourly look tries again")
+            if misses >= NO_RUNNER_NOTE_AFTER:
+                remember_note(st, name, f"no GitHub runner took the fork's build {misses} times in a row ({what}); the sync keeps trying hourly")
+            return NO_RUNNER
         st["failed_upstream"] = head
         st["failed_branch"] = branch_head(plugin)
+        st.pop("no_runner", None)
         log(f"{name}: workflow run {run_id} ended with {conclusion}; the branch was left alone")
         notify(f"{name}: upstream sync needs a hand", f"The rebase or build failed (run {run_id}).")
         remember_note(st, name, f"upstream sync needs a hand (workflow run {run_id} {conclusion})")
@@ -1058,6 +1121,8 @@ def build_and_queue(plugin, st, head):
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)
         raise
+    # only now: a download that fails keeps the misses, and with them the retry
+    st.pop("no_runner", None)
     if bad:
         shutil.rmtree(dest, ignore_errors=True)
         st["failed_upstream"] = head
@@ -1241,9 +1306,17 @@ def main():
     except Exception as ex:
         log(f"solver check: {type(ex).__name__}: {ex}")
     save_state(state)
-    for plugin in PLUGINS:
+    sync_forks(state)
+
+
+def sync_forks(state):
+    """Every fork builds on the same macOS runners, and each miss costs GitHub's 15 minutes: after one, the rest wait.
+    Forks with the fewest misses go first, so one that keeps missing for a reason of its own cannot hold the others back."""
+    runners_short = False
+    for plugin in sorted(PLUGINS, key=lambda p: (state.get(p["name"]) or {}).get("no_runner", 0)):
         try:
-            sync_one(plugin, state)
+            if sync_one(plugin, state, runners_short) == NO_RUNNER:
+                runners_short = True
         except Exception as ex:
             log(f"{plugin['name']}: {type(ex).__name__}: {ex}")
         save_state(state)
