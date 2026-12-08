@@ -1094,7 +1094,11 @@ def build_and_queue(plugin, st, head):
                 log(f"{name}: the jobs of run {run_id} could not be read ({ex}); taken as a run that did not start")
                 missed = True
         if missed:
-            # the failure and note from before still stand: this run says nothing about the fork
+            # the failure and note from before still stand: this run says nothing about the fork.
+            # A failure whose branch was pushed since is another matter: its note asks for a hand already given
+            if st.get("failed_api_level") is None and st.get("failed_branch") not in (None, branch_head(plugin)) and failure_over(st):
+                set_attention(name, None)
+                log(f"{name}: the fork's branch was pushed since its failure; that note is withdrawn while no runner takes the build")
             misses = st.get("no_runner", 0) + 1
             st["no_runner"] = misses
             if conclusion == "timeout" and run_id is not None:

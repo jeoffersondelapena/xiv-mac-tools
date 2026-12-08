@@ -382,6 +382,23 @@ class NoRunner(unittest.TestCase):
             self.assertIn("needs a hand", st["note"], case)
             self.assertNotIn("no_runner", st, case)
 
+    def test_a_failure_mended_by_a_push_is_withdrawn_when_no_runner_takes_the_new_build(self):
+        hand = "upstream sync needs a hand (workflow run 7 failure)"
+        st = {"failed_upstream": "u" * 40, "failed_branch": "a" * 40, "note": hand}
+        returned, notes = self.build(st, self.unclaimed)[:2]
+        self.assertEqual((us.NO_RUNNER, [None]), (returned, notes))
+        self.assertEqual((1, None, None, None), (st["no_runner"], st.get("note"), st.get("failed_branch"), st.get("failed_upstream")))
+        self.assertTrue(us.needs_sync(st, "u" * 40, 15, "b" * 40))
+        # the branch as it failed: the note still asks for what is owed
+        st = {"failed_upstream": "u" * 40, "failed_branch": "b" * 40, "note": hand}
+        returned, notes = self.build(st, self.unclaimed)[:2]
+        self.assertEqual((us.NO_RUNNER, [], hand, "b" * 40), (returned, notes, st["note"], st["failed_branch"]))
+        # a build that waits for this Mac's Dalamud is not a matter of the branch
+        api = "an upstream build for Dalamud API 15 is waiting; this Mac runs API 14"
+        st = {"failed_upstream": "u" * 40, "failed_branch": "a" * 40, "failed_api_level": 14, "note": api}
+        returned, notes = self.build(st, self.unclaimed)[:2]
+        self.assertEqual((us.NO_RUNNER, [], api), (returned, notes, st["note"]))
+
     def test_a_download_that_fails_after_misses_keeps_them_and_the_retry(self):
         st = {"failed_upstream": "u" * 40, "failed_branch": "b" * 40, "no_runner": 6, "note": "no GitHub runner took it"}
 
