@@ -3,10 +3,11 @@ start empty: PlayerTrack's sightings (its database, as SQL text, which git store
 (settings, stars, notes, saved views, the companies it recorded). Run hourly by the launch agent
 com.jeoffersondelapena.xivbackup; run by hand it does the same once, and `--dry` only logs what it would do.
 
-A run with a game window open does nothing: PlayerTrack may be halfway through a write. PlayerTrack's files are only read:
-they are copied first and the copy is dumped. A backup that keeps failing, or that has waited a week for the game to
-close, leaves a note in the game through XIV Helper's attention file."""
-import datetime, fcntl, hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile
+With a game window open a run copies nothing: PlayerTrack may be halfway through a write. A backup whose push failed is
+pushed by the next run all the same. PlayerTrack's files are only read: they are copied first and the copy is dumped.
+A backup that keeps failing, or that has waited a week for the game to close, leaves a note in the game through XIV
+Helper's attention file."""
+import datetime, fcntl, hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile, time
 
 import attention
 import portwatch
@@ -21,12 +22,17 @@ LOG = os.path.join(HERE, "xivbackup.log")
 LOCK = os.path.join(HERE, "xivbackup.lock")
 SOURCE = "Backup"
 DB_FILES = ("data.db", "data.db-wal", "data.db-shm")
-# logs and the crest pictures come back by themselves; the FF Logs key is a secret
+# logs and the crest pictures come back by themselves; the FF Logs key is a secret; the notes are about today, and the
+# backup's own would make every hour a change
 SKIP_DIRS = {"diag", "crests"}
-SKIP_FILES = {"fflogs-key.txt"}
+SKIP_FILES = {"fflogs-key.txt", "attention.txt"}
 SKIP_ENDINGS = (".lock", ".claim", ".new", ".tmp")
 FAILING_FOR = datetime.timedelta(hours=24)
 WAITING_FOR = datetime.timedelta(days=7)
+PUSH_TRIES = 3
+PUSH_AGAIN_AFTER = 60
+# git sends what its buffer (1 MB) cannot hold in chunks, which GitHub answered with HTTP 400 on the first real backup
+PUSH_BUFFER = 64 * 1024 * 1024
 
 
 def log(line, now=None):
@@ -124,21 +130,84 @@ def mirror_helper(target, source=HELPER):
             os.rmdir(folder)
 
 
-def git(*args, repo=REPO):
-    done = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=300)
+def git(*args, config=()):
+    settings = [part for setting in config for part in ("-c", setting)]
+    done = subprocess.run(["git", *settings, *args], cwd=REPO, capture_output=True, text=True, timeout=300)
     if done.returncode != 0:
         raise RuntimeError(f"git {args[0]}: {(done.stderr or done.stdout).strip()[:200]}")
     return done.stdout
 
 
+def copy(state, now, dry=False):
+    """Commits the data as it is now. True when the last commit holds it, False while a game window keeps it waiting."""
+    mark = fingerprint(HELPER, PLAYERTRACK)
+    if mark == state.get("fingerprint"):
+        log("unchanged since the last backup", now)
+        state.pop("waiting_since", None)
+        return True
+    if game_running():
+        log("changed, but a game window is open: waiting for it to close", now)
+        state.setdefault("waiting_since", now.isoformat())
+        return False
+    if dry:
+        log(f"would back up {len(helper_files(HELPER))} XIV Helper files and PlayerTrack's database", now)
+        return False
+    os.makedirs(os.path.join(REPO, "PlayerTrack"), exist_ok=True)
+    dump_playertrack(os.path.join(REPO, "PlayerTrack", "data.sql"), PLAYERTRACK)
+    mirror_helper(os.path.join(REPO, "XIVHelper"), HELPER)
+    git("add", "-A")
+    differs = bool(git("status", "--porcelain").strip())
+    if differs:
+        git("commit", "-q", "-m", f"Backup {now.strftime('%Y-%m-%d %H:%M')}")
+    log("copied" if differs else "copied: nothing differed from the last one", now)
+    state.update(fingerprint=mark, copied_at=now.isoformat())
+    state.pop("waiting_since", None)
+    return True
+
+
+def send(state, now, dry=False, sleep=time.sleep):
+    """Pushes every commit GitHub lacks, this run's or an earlier one's whose push failed: that needs the network, not the game
+    closed. An hourly run can come the moment the Mac wakes, before its network does, so a failed push is tried twice more."""
+    waiting = int(git("rev-list", "--count", "@{upstream}..HEAD"))
+    if waiting and dry:
+        log(f"would push {waiting} backup(s)", now)
+        return False
+    if waiting:
+        for more in range(PUSH_TRIES - 1, -1, -1):
+            try:
+                git("push", "-q", config=[f"http.postBuffer={PUSH_BUFFER}"])
+                break
+            except (RuntimeError, subprocess.TimeoutExpired):
+                if not more:
+                    raise
+                sleep(PUSH_AGAIN_AFTER)
+        log(f"pushed {waiting} backup(s)", now)
+    if state.get("copied_at"):
+        state["last_success"] = state["copied_at"]
+    return True
+
+
+def attempt(state, half, now, work):
+    """Runs one half of a backup, "copy" or "push", and keeps since when it has been failing, until it works again."""
+    failing = state.setdefault("failing", {})
+    try:
+        if work():
+            failing.pop(half, None)
+    except (OSError, RuntimeError, sqlite3.Error, subprocess.TimeoutExpired) as ex:
+        # git words an error in several lines; a note is one
+        failing[half] = {"since": failing.get(half, {}).get("since", now.isoformat()), "error": " ".join(str(ex).split())[:200]}
+        log(f"FAILED ({half}): {failing[half]['error']}", now)
+
+
 def note_for(state, now):
     """The note a run leaves after it: failing for a day, or a week of waiting for the game to close; None clears it."""
-    def at(key):
-        return datetime.datetime.fromisoformat(state[key]) if state.get(key) else None
-    success, failing, waiting = at("last_success"), at("failing_since"), at("waiting_since")
+    def at(text):
+        return datetime.datetime.fromisoformat(text) if text else None
+    success, waiting = at(state.get("last_success")), at(state.get("waiting_since"))
     since = f"since {attention.kept(success)}" if success else "yet"
-    if failing and now - failing >= FAILING_FOR:
-        return attention.event_note(f"the game data has not been backed up {since}; the last try failed: {state.get('last_error', 'unknown')}",
+    failing = [half for half in state.get("failing", {}).values() if now - at(half["since"]) >= FAILING_FOR]
+    if failing:
+        return attention.event_note(f"the game data has not been backed up {since}; the last try failed: {min(failing, key=lambda h: h['since'])['error']}",
                                     when=now, noted=True)
     if waiting and now - waiting >= WAITING_FOR:
         return attention.event_note(f"the game data has not been backed up {since}: a game window was open at every hourly try for a week",
@@ -160,43 +229,16 @@ def save_state(state):
     os.replace(STATE + ".new", STATE)
 
 
-def run(now=None, dry=False):
+def run(now=None, dry=False, sleep=time.sleep):
     now = now or datetime.datetime.now()
     state = load_state()
-    if not os.path.isdir(os.path.join(REPO, ".git")):
-        state.setdefault("failing_since", now.isoformat())
-        state["last_error"] = f"the backup repo is not at {REPO}"
-        log(f"FAILED: {state['last_error']}", now)
+    if os.path.isdir(os.path.join(REPO, ".git")):
+        attempt(state, "copy", now, lambda: copy(state, now, dry))
+        attempt(state, "push", now, lambda: send(state, now, dry, sleep))
     else:
-        mark = fingerprint()
-        if mark == state.get("fingerprint"):
-            log("unchanged since the last backup", now)
-            state.pop("waiting_since", None)
-        elif game_running():
-            log("changed, but a game window is open: waiting for it to close", now)
-            state.setdefault("waiting_since", now.isoformat())
-        elif dry:
-            log(f"would back up {len(helper_files())} XIV Helper files and PlayerTrack's database", now)
-            return state
-        else:
-            try:
-                os.makedirs(os.path.join(REPO, "PlayerTrack"), exist_ok=True)
-                dump_playertrack(os.path.join(REPO, "PlayerTrack", "data.sql"))
-                mirror_helper(os.path.join(REPO, "XIVHelper"))
-                git("add", "-A")
-                if git("status", "--porcelain").strip():
-                    git("commit", "-q", "-m", f"Backup {now.strftime('%Y-%m-%d %H:%M')}")
-                    git("push", "-q")
-                    log("backed up and pushed", now)
-                else:
-                    log("backed up: nothing differed from the last one", now)
-                state.update(fingerprint=mark, last_success=now.isoformat())
-                for key in ("failing_since", "waiting_since", "last_error"):
-                    state.pop(key, None)
-            except (OSError, RuntimeError, sqlite3.Error, subprocess.TimeoutExpired) as ex:
-                state.setdefault("failing_since", now.isoformat())
-                state["last_error"] = str(ex)[:200]
-                log(f"FAILED: {state['last_error']}", now)
+        def missing():
+            raise RuntimeError(f"the backup repo is not at {REPO}")
+        attempt(state, "copy", now, missing)
     if not dry:
         save_state(state)
         attention.set_attention(SOURCE, note_for(state, now))
