@@ -22,9 +22,9 @@ LOG = os.path.join(HERE, "xivbackup.log")
 LOCK = os.path.join(HERE, "xivbackup.lock")
 SOURCE = "Backup"
 DB_FILES = ("data.db", "data.db-wal", "data.db-shm")
-# logs and the crest pictures come back by themselves; the FF Logs key is a secret; the notes are about today, and the
-# backup's own would make every hour a change
-SKIP_DIRS = {"diag", "crests"}
+# logs and pictures come back by themselves, and a read not ended is over by the next copy
+SKIP_DIRS = {"diag", "crests", "faces", "player-reads"}
+# a secret, and notes that are about today: the backup's own would make every hour a change
 SKIP_FILES = {"fflogs-key.txt", "attention.txt"}
 SKIP_ENDINGS = (".lock", ".claim", ".new", ".tmp")
 FAILING_FOR = datetime.timedelta(hours=24)

@@ -9,7 +9,7 @@ class WhatIsKept(unittest.TestCase):
     def test_settings_and_companies_are_kept_logs_pictures_locks_and_the_key_are_not(self):
         for kept in ("settings.json", "companies/9233505136016359495.json", "character-0040000002D790C3.json", "job-ranks.json"):
             self.assertTrue(xivbackup.kept(kept), kept)
-        for left in ("diag/helper-2026-12-11.log", "crests/B123.png", "fflogs-key.txt", "attention.txt", "job-ranks.lock", "companies/9.claim",
+        for left in ("diag/helper-2026-12-11.log", "crests/B123.png", "faces/7-20261213090000.jpg", "player-reads/a.json", "fflogs-key.txt", "attention.txt", "job-ranks.lock", "companies/9.claim",
                      "settings.json.new", "companies/companies.lock"):
             self.assertFalse(xivbackup.kept(left), left)
 
