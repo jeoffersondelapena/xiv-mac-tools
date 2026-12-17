@@ -12,7 +12,7 @@ pruned to the newest few of each kind.
 
 Two more chores ride on the tick: after a game patch, once the game-data source has caught up, the
 GatherBuddy Reborn lists are regenerated and the settings policy re-applied (game closed); and once a
-week Codex's wiki data is rebuilt and handed to the plugin. When GatherBuddy Reborn or Wrath Combo changes
+week the wiki data of XIV Helper's limited jobs page is rebuilt and handed to the plugin. When GatherBuddy Reborn or Wrath Combo changes
 version, its settings policy is checked again and re-applied with the game closed.
 
 By hand, for a change made in a fork itself (pushed first): `--build NAME` runs the fork's workflow and
@@ -58,10 +58,9 @@ GAME_VER = os.path.join(BASE, "ffxiv", "game", "ffxivgame.ver")
 XIVAPI_PROBE = "https://v2.xivapi.com/api/sheet/Item?limit=1&fields=Name"   # its "version" is the key of the patch it serves
 LISTS_TOOL = os.path.expanduser("~/.claude/skills/gbr-lists/gbr_lists.py")
 SETTINGS_TOOL = os.path.expanduser("~/.claude/skills/gbr-settings/gbr_check.py")
-CODEX_PIPELINE = os.path.expanduser("~/Projects/ffxiv-codex/data/pipeline/run_all.py")
-CODEX_DATA = os.path.expanduser("~/Projects/ffxiv-codex/data/codex-data.json")
-CODEX_LIVE = os.path.join(BASE, "pluginConfigs", "Codex", "codex-data.json")
-CODEX_REFRESH_DAYS = 7
+BOOKS_PIPELINE = os.path.expanduser("~/Projects/xiv-helper/tools/limited_jobs/run_all.py")
+BOOKS_LIVE = os.path.join(BASE, "pluginConfigs", "XIVHelper", "limited-jobs.json")
+BOOKS_REFRESH_DAYS = 7
 WRATH_TOOL = os.path.expanduser("~/.claude/skills/wrath-settings/wrath_check.py")
 GEAR_SOURCE = "Gear plan"
 # each kind's floor follows the data: the top item level seen minus this, so a new expansion raises it by itself
@@ -578,7 +577,8 @@ def seed(state, version, api_key, now, plugin_versions=()):
     st = state.setdefault("patch", {})
     if version and "game_version" not in st:
         st["game_version"], st["api_key"] = version, api_key
-    state.setdefault("codex_refreshed", now.isoformat(timespec="seconds"))
+    # until 2026-12-17 the data was Codex's, under that name
+    state.setdefault("books_refreshed", state.pop("codex_refreshed", None) or now.isoformat(timespec="seconds"))
     policies = state.setdefault("policies", {})
     for name, pv in plugin_versions:
         if pv and name not in policies:
@@ -640,8 +640,8 @@ def patch_regen_needed(state, version, api_key, running):
     return version != st["game_version"] and api_key != st.get("api_key")
 
 
-def codex_refresh_due(state, now, days=CODEX_REFRESH_DAYS):
-    last = state.get("codex_refreshed")
+def books_refresh_due(state, now, days=BOOKS_REFRESH_DAYS):
+    last = state.get("books_refreshed")
     if not last:
         return False
     return (now - datetime.datetime.fromisoformat(last)).days >= days
@@ -675,22 +675,19 @@ def regenerate_after_patch(state, version, api_key):
     notify("Lists regenerated for the new patch", f"Game {version}. {result[8:120]}")
 
 
-def refresh_codex(state, now):
-    log("refreshing Codex's data from the wiki")
-    r = subprocess.run([sys.executable, CODEX_PIPELINE], capture_output=True, text=True, timeout=TOOL_TIMEOUT)
-    if r.returncode != 0 or not os.path.exists(CODEX_DATA):
+def refresh_books(state, now):
+    log("refreshing the limited jobs' data from the wiki")
+    # it hands nothing over that lost something against the data the plugin ships, and says why
+    r = subprocess.run([sys.executable, BOOKS_PIPELINE, BOOKS_LIVE], capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+    if r.returncode != 0:
         tail = (r.stderr.strip().splitlines() or r.stdout.strip().splitlines() or [""])[-1]
-        log(f"Codex data refresh failed: {tail}")
-        notify("Codex data refresh failed", tail[:200])
+        log(f"limited jobs data refresh failed: {tail}")
+        notify("Limited jobs data refresh failed", tail[:200])
         # try again tomorrow rather than every hour
-        state["codex_refreshed"] = (now - datetime.timedelta(days=CODEX_REFRESH_DAYS - 1)).isoformat(timespec="seconds")
+        state["books_refreshed"] = (now - datetime.timedelta(days=BOOKS_REFRESH_DAYS - 1)).isoformat(timespec="seconds")
         return
-    os.makedirs(os.path.dirname(CODEX_LIVE), exist_ok=True)
-    tmp = CODEX_LIVE + ".tmp"
-    shutil.copyfile(CODEX_DATA, tmp)
-    os.replace(tmp, CODEX_LIVE)
-    state["codex_refreshed"] = now.isoformat(timespec="seconds")
-    log("Codex data refreshed; the plugin picks it up at the next launch or /codex reload")
+    state["books_refreshed"] = now.isoformat(timespec="seconds")
+    log("limited jobs data refreshed; the plugin takes it up by itself")
 
 
 def xivapi_json(url):
@@ -1294,10 +1291,10 @@ def main():
     except Exception as ex:
         log(f"patch regeneration: {type(ex).__name__}: {ex}")
     try:
-        if codex_refresh_due(state, now):
-            refresh_codex(state, now)
+        if books_refresh_due(state, now):
+            refresh_books(state, now)
     except Exception as ex:
-        log(f"Codex refresh: {type(ex).__name__}: {ex}")
+        log(f"limited jobs refresh: {type(ex).__name__}: {ex}")
     for pol, (_, pv) in zip(POLICIES, plugin_versions):
         try:
             if policy_check_needed(state, pol["name"], pv):

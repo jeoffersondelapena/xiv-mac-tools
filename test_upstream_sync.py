@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tests for the upstream sync decisions. Run: python3 -m unittest test_upstream_sync"""
 import json
-import contextlib, datetime, errno, fcntl, hashlib, importlib.util, io, os, tempfile, time, unittest
+import contextlib, datetime, errno, fcntl, hashlib, importlib.util, io, os, subprocess, tempfile, time, unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("us", os.path.join(os.path.dirname(os.path.abspath(__file__)), "upstream_sync.py"))
 us = importlib.util.module_from_spec(spec)
@@ -157,7 +158,7 @@ class Sweep(unittest.TestCase):
             for path in (stale, waiting):
                 os.utime(path, (self.now - us.QUEUE_REST - 60,) * 2)
             os.utime(fresh, (self.now - 60,) * 2)
-            state = {"P": {"pending_install": {"dest": waiting, "upstream": "u", "sha": "s"}}, "Q": {}, "codex_refreshed": "2026-11-29"}
+            state = {"P": {"pending_install": {"dest": waiting, "upstream": "u", "sha": "s"}}, "Q": {}, "books_refreshed": "2026-11-29"}
             self.assertEqual(([stale], []), us.sweep_queue(state, self.now, root))
             self.assertFalse(os.path.exists(stale))
             self.assertTrue(os.path.isdir(waiting) and os.path.isdir(fresh))
@@ -1195,7 +1196,7 @@ class PatchAndWikiChores(unittest.TestCase):
         state = {}
         us.seed(state, "2026.09.15.0000.0000", "key-a", self.NOW)
         self.assertEqual({"game_version": "2026.09.15.0000.0000", "api_key": "key-a"}, state["patch"])
-        self.assertEqual("2026-09-29T12:00:00", state["codex_refreshed"])
+        self.assertEqual("2026-09-29T12:00:00", state["books_refreshed"])
         self.assertFalse(us.patch_regen_needed(state, "2026.09.15.0000.0000", "key-a", running=False))
 
     def test_a_patch_waits_for_the_data_source_and_a_closed_game(self):
@@ -1248,9 +1249,34 @@ class PatchAndWikiChores(unittest.TestCase):
             self.assertIsNone(us.plugin_version(os.path.join(d, "*", "Other.json")))
 
     def test_the_wiki_refresh_is_weekly_from_the_last_one(self):
-        self.assertFalse(us.codex_refresh_due({}, self.NOW))
-        self.assertFalse(us.codex_refresh_due({"codex_refreshed": "2026-09-23T12:00:01"}, self.NOW))
-        self.assertTrue(us.codex_refresh_due({"codex_refreshed": "2026-09-22T12:00:00"}, self.NOW))
+        self.assertFalse(us.books_refresh_due({}, self.NOW))
+        self.assertFalse(us.books_refresh_due({"books_refreshed": "2026-09-23T12:00:01"}, self.NOW))
+        self.assertTrue(us.books_refresh_due({"books_refreshed": "2026-09-22T12:00:00"}, self.NOW))
+
+    def test_the_last_refresh_is_carried_over_from_codex(self):
+        state = {"codex_refreshed": "2026-09-27T08:00:00"}
+        us.seed(state, None, None, self.NOW)
+        self.assertEqual({"books_refreshed": "2026-09-27T08:00:00"}, {k: v for k, v in state.items() if k.endswith("refreshed")})
+        us.seed(state, None, None, self.NOW + datetime.timedelta(days=1))
+        self.assertEqual("2026-09-27T08:00:00", state["books_refreshed"])
+
+    def test_a_refresh_goes_to_the_plugins_folder_and_a_failed_one_is_tried_again_the_next_day(self):
+        ran, told, code = [], [], 0
+
+        def run(args, **_):
+            ran.append(args[1:])
+            return subprocess.CompletedProcess(args, code, "Done", "spells missing: 5\n" if code else "")
+
+        with mock.patch.object(us.subprocess, "run", run), mock.patch.object(us, "notify", lambda *a: told.append(a)), mock.patch.object(us, "log", lambda *_: None):
+            state = {}
+            us.refresh_books(state, self.NOW)
+            self.assertEqual([[us.BOOKS_PIPELINE, us.BOOKS_LIVE]], ran)
+            self.assertEqual(("2026-09-29T12:00:00", []), (state["books_refreshed"], told))
+            code = 1
+            us.refresh_books(state, self.NOW)
+        self.assertEqual([("Limited jobs data refresh failed", "spells missing: 5")], told)
+        self.assertFalse(us.books_refresh_due(state, self.NOW + datetime.timedelta(hours=23)))
+        self.assertTrue(us.books_refresh_due(state, self.NOW + datetime.timedelta(days=1)))
 
 
 class AttentionNotes(unittest.TestCase):
