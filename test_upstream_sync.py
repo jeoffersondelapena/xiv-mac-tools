@@ -1279,6 +1279,81 @@ class PatchAndWikiChores(unittest.TestCase):
         self.assertTrue(us.books_refresh_due(state, self.NOW + datetime.timedelta(days=1)))
 
 
+class Launcher(unittest.TestCase):
+    NOW = datetime.datetime(2026, 12, 18, 9, 0, 0)
+
+    @staticmethod
+    def feed(*versions):
+        items = "".join(f"<item><title>{v}</title><sparkle:version>{b}</sparkle:version><sparkle:shortVersionString>{v}</sparkle:shortVersionString>"
+                        f"<description><![CDATA[ <h2>Changelog</h2> <ul> <li>{c}</li> </ul> ]]></description></item>" for b, v, c in versions)
+        return f'<?xml version="1.0" standalone="yes"?><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0"><channel>{items}</channel></rss>'
+
+    OLD = ((193, "5.6.2", "New Wine"), (195, "5.7.1", "Fixed a start"))
+    NEW = OLD + ((196, "5.7.2", "Fixed the mouse."),)
+
+    def check(self, state, feed, now=None, here=(193, "5.6.2"), skipped="195"):
+        """One tick; what it returned, and every note written meanwhile."""
+        notes = []
+
+        def fetch(_):
+            if isinstance(feed, Exception):
+                raise feed
+            return feed
+
+        with mock.patch.object(us, "set_attention", lambda source, note: notes.append((source, note))), mock.patch.object(us, "log", lambda *_: None):
+            return us.launcher_check(state, now or self.NOW, fetch, lambda: here, lambda: skipped), notes
+
+    def test_the_highest_build_counts_wherever_it_stands_in_the_feed(self):
+        self.assertEqual((196, "5.7.2", "Fixed the mouse."), us.newest_launcher(self.feed(self.NEW[2], self.NEW[0], self.NEW[1])))
+
+    def test_a_skipped_version_and_the_installed_one_are_no_news(self):
+        self.assertEqual((None, []), self.check({}, self.feed(*self.OLD)))
+        self.assertEqual((None, []), self.check({}, self.feed(*self.OLD), here=(195, "5.7.1"), skipped=""))
+
+    def test_a_newer_one_is_told_once_and_stands_until_it_is_installed(self):
+        state = {}
+        note, written = self.check(state, self.feed(*self.NEW))
+        self.assertEqual("XIV on Mac 5.7.2 is out and 5.6.2 is installed; ask whether it still loses the camera drag before installing it. Changelog: Fixed the mouse. (noted Dec 18 at 9:00 AM)", note)
+        self.assertEqual([("Launcher", note)], written)
+        self.assertEqual([("Launcher", note)], us.reassert_notes(state))
+        day = self.NOW + datetime.timedelta(days=1)
+        self.assertEqual((None, []), self.check(state, self.feed(*self.NEW), day))
+        self.assertEqual((None, [("Launcher", None)]), self.check(state, self.feed(*self.NEW), day, here=(196, "5.7.2")))
+        self.assertEqual([], us.reassert_notes(state))
+
+    def test_skipping_it_in_the_launcher_ends_the_note_and_the_next_version_is_told(self):
+        state = {}
+        self.check(state, self.feed(*self.NEW))
+        day = self.NOW + datetime.timedelta(days=1)
+        self.assertEqual((None, [("Launcher", None)]), self.check(state, self.feed(*self.NEW), day, skipped="196"))
+        note, _ = self.check(state, self.feed(*self.NEW, (200, "5.8", "")), day + datetime.timedelta(days=1), skipped="196")
+        self.assertIn("XIV on Mac 5.8 is out", note)
+        self.assertIn("Changelog: none", note)
+
+    def test_the_feed_is_read_every_six_hours(self):
+        state = {}
+        self.check(state, self.feed(*self.OLD))
+        self.assertEqual((None, []), self.check(state, self.feed(*self.NEW), self.NOW + datetime.timedelta(hours=5)))
+        self.assertIsNotNone(self.check(state, self.feed(*self.NEW), self.NOW + datetime.timedelta(hours=6))[0])
+
+    def test_a_feed_that_stays_unreadable_is_told_after_a_week_and_taken_back_once_it_answers(self):
+        state = {}
+        self.assertEqual((None, []), self.check(state, OSError("no route")))
+        self.assertEqual((None, []), self.check(state, OSError("no route"), self.NOW + datetime.timedelta(days=6)))
+        note, _ = self.check(state, OSError("no route"), self.NOW + datetime.timedelta(days=7))
+        self.assertIn("feed cannot be read", note)
+        self.assertEqual((None, []), self.check(state, "<rss/>", self.NOW + datetime.timedelta(days=8)))
+        self.assertEqual((None, [("Launcher", None)]), self.check(state, self.feed(*self.OLD), self.NOW + datetime.timedelta(days=9)))
+        self.assertEqual([], us.reassert_notes(state))
+
+    def test_a_note_of_a_newer_version_outlives_a_feed_that_fails(self):
+        state = {}
+        note, _ = self.check(state, self.feed(*self.NEW))
+        self.assertEqual((None, []), self.check(state, OSError("no route"), self.NOW + datetime.timedelta(days=9)))
+        self.assertEqual((None, []), self.check(state, self.feed(*self.NEW), self.NOW + datetime.timedelta(days=10)))
+        self.assertEqual([("Launcher", note)], us.reassert_notes(state))
+
+
 class AttentionNotes(unittest.TestCase):
     def test_a_note_is_written_replaced_and_cleared_per_source(self):
         import importlib.util

@@ -15,13 +15,17 @@ GatherBuddy Reborn lists are regenerated and the settings policy re-applied (gam
 week the wiki data of XIV Helper's limited jobs page is rebuilt and handed to the plugin. When GatherBuddy Reborn or Wrath Combo changes
 version, its settings policy is checked again and re-applied with the game closed.
 
+A launcher newer than the installed one is told in the game too: it no longer updates itself, since 5.7 and 5.7.1
+lose the camera drag.
+
 By hand, for a change made in a fork itself (pushed first): `--build NAME` runs the fork's workflow and
 queues the verified build exactly as a sync would; `--install-now NAME` places a queued build while the game
 runs, for the player to switch the plugin off and on.
 """
-import datetime, errno, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import datetime, errno, glob, hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import xml.etree.ElementTree as ElementTree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from attention import ATTENTION, attention_lines, set_attention  # noqa: E402,F401
+from attention import ATTENTION, attention_lines, event_note, set_attention  # noqa: E402,F401
 
 import portwatch
 
@@ -61,6 +65,12 @@ SETTINGS_TOOL = os.path.expanduser("~/.claude/skills/gbr-settings/gbr_check.py")
 BOOKS_PIPELINE = os.path.expanduser("~/Projects/xiv-helper/tools/limited_jobs/run_all.py")
 BOOKS_LIVE = os.path.join(BASE, "pluginConfigs", "XIVHelper", "limited-jobs.json")
 BOOKS_REFRESH_DAYS = 7
+LAUNCHER_SOURCE = "Launcher"
+LAUNCHER_APP = "/Applications/XIV on Mac.app"
+LAUNCHER_DOMAIN = "dezent.XIV-on-Mac"
+LAUNCHER_FEED = "https://softwareupdate.xivmac.com/sites/default/files/update_data/xivonmac_appcast.xml"
+LAUNCHER_HOURS = 6
+LAUNCHER_SILENT_DAYS = 7
 WRATH_TOOL = os.path.expanduser("~/.claude/skills/wrath-settings/wrath_check.py")
 GEAR_SOURCE = "Gear plan"
 # each kind's floor follows the data: the top item level seen minus this, so a new expansion raises it by itself
@@ -690,6 +700,66 @@ def refresh_books(state, now):
     log("limited jobs data refreshed; the plugin takes it up by itself")
 
 
+def newest_launcher(feed):
+    """(build, version, changelog in one line) of the highest build in the launcher's update feed."""
+    sparkle = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+    found = []
+    for item in ElementTree.fromstring(feed).iter("item"):
+        build = item.findtext(sparkle + "version") or ""
+        if build.strip().isdigit():
+            words = re.sub(r"<[^>]+>", " ", item.findtext("description") or "")
+            found.append((int(build), (item.findtext(sparkle + "shortVersionString") or item.findtext("title") or "").strip(),
+                          re.sub(r"^Changelog\b\s*", "", re.sub(r"\s+", " ", words).strip())))
+    return max(found)
+
+
+def installed_launcher(app=LAUNCHER_APP):
+    """(build, version) of the launcher on this Mac."""
+    with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
+        info = plistlib.load(f)
+    return int(info["CFBundleVersion"]), info["CFBundleShortVersionString"]
+
+
+def skipped_launcher():
+    """The build the player told the launcher to skip, as text; empty when none."""
+    r = subprocess.run(["defaults", "read", LAUNCHER_DOMAIN, "SUSkippedVersion"], capture_output=True, text=True, timeout=30)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def launcher_check(state, now, fetch=None, installed=installed_launcher, skipped=skipped_launcher):
+    """The note on a launcher newer than the installed one; None where there is nothing new to say. It goes when that
+    version is installed or skipped in the launcher's own window."""
+    st = state.setdefault(LAUNCHER_SOURCE, {})
+    here, passed = installed(), skipped()
+    told = st.get("build")
+    if told and (here[0] >= told or passed == str(told)):
+        st.pop("build"), st.pop("note", None)
+        set_attention(LAUNCHER_SOURCE, None)
+    last = st.get("checked")
+    if last and (now - datetime.datetime.fromisoformat(last)).total_seconds() < LAUNCHER_HOURS * 3600:
+        return None
+    try:
+        build, version, changes = newest_launcher((fetch or http_text)(LAUNCHER_FEED))
+    except Exception as ex:
+        since = st.setdefault("silent_since", now.isoformat(timespec="seconds"))
+        log(f"launcher feed: {type(ex).__name__}: {ex}")
+        if (now - datetime.datetime.fromisoformat(since)).days < LAUNCHER_SILENT_DAYS or st.get("note"):
+            return None
+        note = event_note("the launcher's update feed cannot be read, so a newer XIV on Mac would not be told here", when=now, noted=True)
+        remember_note(st, LAUNCHER_SOURCE, note)
+        return note
+    st["checked"] = now.isoformat(timespec="seconds")
+    if st.pop("silent_since", None) and st.get("note") and not st.get("build"):
+        st.pop("note")
+        set_attention(LAUNCHER_SOURCE, None)
+    if build <= max(here[0], st.get("build", 0)) or passed == str(build):
+        return None
+    note = event_note(f"XIV on Mac {version} is out and {here[1]} is installed; ask whether it still loses the camera drag before installing it. Changelog: {changes[:200] or 'none'}", when=now, noted=True)
+    st["build"] = build
+    remember_note(st, LAUNCHER_SOURCE, note)
+    return note
+
+
 def xivapi_json(url):
     req = urllib.request.Request(url, headers={"User-Agent": "xiv-mac-tools/1"})
     return json.load(urllib.request.urlopen(req, timeout=60))
@@ -1295,6 +1365,13 @@ def main():
             refresh_books(state, now)
     except Exception as ex:
         log(f"limited jobs refresh: {type(ex).__name__}: {ex}")
+    try:
+        note = launcher_check(state, now)
+        if note:
+            log(f"launcher: {note}")
+            notify("XIV on Mac launcher", note[:200])
+    except Exception as ex:
+        log(f"launcher check: {type(ex).__name__}: {ex}")
     for pol, (_, pv) in zip(POLICIES, plugin_versions):
         try:
             if policy_check_needed(state, pol["name"], pv):
