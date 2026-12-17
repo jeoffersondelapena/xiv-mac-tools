@@ -1435,6 +1435,86 @@ class StaleServer(unittest.TestCase):
         self.assertFalse(pw.REAL_SERVER_RE.search("/Applications/XIV on Mac.app/Contents/Resources/wine/bin/wineserver -w"))
 
 
+class OtherPrefixes(unittest.TestCase):
+    """A Wine server of another folder, as my tests start one, is no part of a game's session."""
+    REAL = "/Applications/XIV on Mac.app/Contents/Resources/wine/lib/wine/../../bin/wineserver"
+
+    def setUp(self):
+        import tempfile
+        self.prefix = tempfile.mkdtemp()
+        st = os.stat(self.prefix)
+        self.own = f"/private/tmp/.wine-501/server-{st.st_dev:x}-{st.st_ino:x}"
+        self.other = f"/private/tmp/.wine-501/server-{st.st_dev:x}-{st.st_ino + 1:x}"
+        self.folders, self.killed, self.alive = {}, [], set()
+        pw._server_dirs.clear()
+        for name, value in (("PREFIX", self.prefix), ("log", lambda msg: None)):
+            saved = getattr(pw, name)
+            self.addCleanup(setattr, pw, name, saved)
+            setattr(pw, name, value)
+        for where, name, value in ((pw.subprocess, "run", self.run_fake), (pw.time, "sleep", lambda s: None)):
+            saved = getattr(where, name)
+            self.addCleanup(setattr, where, name, saved)
+            setattr(where, name, value)
+
+    def run_fake(self, cmd, **kw):
+        class Done:
+            stdout = ""
+        done = Done()
+        if cmd[0] == "lsof":
+            folder = self.folders.get(int(cmd[3]))
+            done.stdout = f"p{cmd[3]}\nfcwd\nn{folder}\n" if folder else ""
+        elif cmd[0] == "ps" and "lstart" in cmd[2]:
+            done.stdout = "".join(f"{pid} Thu Dec 17 20:00:00 2026     {self.REAL}\n" for pid in sorted(self.alive))
+        elif cmd[0] == "ps":
+            done.stdout = "".join(f"{pid} {self.REAL}\n" for pid in sorted(self.alive)) + "900 C:\\windows\\system32\\services.exe\n"
+        elif cmd[0] == "kill":
+            self.killed.append(int(cmd[2]))
+            self.alive.discard(int(cmd[2]))
+        return done
+
+    def servers(self, **folders):
+        self.folders = {int(pid[1:]): folder for pid, folder in folders.items()}
+        self.alive = set(self.folders)
+
+    def sweep(self):
+        import tempfile
+        keeper = pw.ServerSweep(tempfile.mkdtemp())
+        keeper.tick(1797512400.0 + 3600, [])
+        keeper.tick(1797512400.0 + 3700, [])
+        return self.killed
+
+    def test_one_of_another_folder_is_left_alone_with_all_its_processes(self):
+        self.servers(p700=self.other)
+        self.assertEqual([], self.sweep())
+
+    def test_a_leftover_of_the_game_is_still_cleared(self):
+        self.servers(p701=self.own)
+        self.assertEqual([701, 900], self.sweep())
+
+    def test_beside_another_folders_only_the_games_goes(self):
+        self.servers(p700=self.other, p701=self.own)
+        self.assertEqual([701], self.sweep())
+
+    def test_one_whose_folder_cannot_be_read_counts_as_the_games(self):
+        self.servers(p702=None)
+        self.assertEqual([702, 900], self.sweep())
+
+    def test_only_the_games_are_counted(self):
+        self.servers(p700=self.other, p701=self.own)
+        self.assertEqual([701], pw.wineserver_pids())
+        self.assertEqual(1, pw.wineserver_count())
+        self.servers(p700=self.other)
+        self.assertFalse(pw.wineserver_alive())
+
+    def test_a_number_used_again_is_looked_up_again(self):
+        self.servers(p700=self.other)
+        self.assertEqual([], pw.wineserver_pids())
+        self.alive.clear()
+        self.assertEqual([], pw.wineserver_pids())
+        self.servers(p700=self.own)
+        self.assertEqual([700], pw.wineserver_pids())
+
+
 class StuckClosing(unittest.TestCase):
     CLOSING = "[22:44:32.376] unloading; game closing"
 

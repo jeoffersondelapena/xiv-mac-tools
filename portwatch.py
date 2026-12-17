@@ -1157,9 +1157,33 @@ def is_wineserver_line(line):
     return bool(WINESERVER_RE.search(line))
 
 
+PREFIX = os.path.join(BASE, "wineprefix")
+_server_dirs = {}
+
+
+def server_dir(pid):
+    """The folder a server works in, named after its prefix; None where it cannot be told."""
+    if pid not in _server_dirs:
+        out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
+        found = [line[1:] for line in out.splitlines() if line.startswith("n")]
+        if not found or not os.path.basename(found[-1]).startswith("server-"):
+            return None
+        _server_dirs[pid] = found[-1]
+    return _server_dirs[pid]
+
+
+def serves_the_game(folder, prefix=None):
+    """False only for a server known to serve another prefix: a test in a folder of its own is no part of a game's
+    session (2026-12-17: one was cleared away in the middle of its run)."""
+    try:
+        st = os.stat(prefix or PREFIX)
+    except OSError:
+        return True
+    return folder is None or os.path.basename(folder) == f"server-{st.st_dev:x}-{st.st_ino:x}"
+
+
 def wineserver_count():
-    out = subprocess.run(["ps", "-Ao", "command="], capture_output=True, text=True).stdout
-    return sum(is_wineserver_line(line) for line in out.splitlines())
+    return len(wineserver_pids())
 
 
 def server_socket_listening():
@@ -1193,7 +1217,10 @@ def launch_verdict(n_games, n_servers):
 
 def wineserver_pids():
     out = subprocess.run(["ps", "-Ao", "pid=,command="], capture_output=True, text=True).stdout
-    return [int(l.split(None, 1)[0]) for l in out.splitlines() if is_wineserver_line(l.split(None, 1)[1] if " " in l.strip() else "")]
+    found = [int(l.split(None, 1)[0]) for l in out.splitlines() if is_wineserver_line(l.split(None, 1)[1] if " " in l.strip() else "")]
+    for gone in [pid for pid in _server_dirs if pid not in found]:
+        del _server_dirs[gone]
+    return [pid for pid in found if serves_the_game(server_dir(pid))]
 
 
 def wineserver_starts():
@@ -1268,9 +1295,10 @@ def last_exit_was_kill(directory):
 
 
 def wine_ages(now):
-    """(real server ages, age of the youngest Wine-side process) from one listing."""
+    """(the game's real servers with their ages, whether one of another prefix runs, age of the youngest Wine-side process)
+    from one listing."""
     out = subprocess.run(["ps", "-Ao", "pid=,lstart=,command="], capture_output=True, text=True).stdout
-    servers, youngest = [], None
+    servers, other, youngest = [], False, None
     for line in out.splitlines():
         m = re.match(r"\s*(\d+)\s+(\w{3} \w{3}\s+\d+ \d{2}:\d{2}:\d{2} \d{4})\s+(.*)$", line)
         if not m:
@@ -1283,10 +1311,12 @@ def wine_ages(now):
             age = now - datetime.datetime.strptime(m.group(2), "%a %b %d %H:%M:%S %Y").timestamp()
         except ValueError:
             continue
-        if real:
+        if real and serves_the_game(server_dir(int(m.group(1)))):
             servers.append((int(m.group(1)), age))
+        elif real:
+            other = True
         youngest = age if youngest is None else min(youngest, age)
-    return servers, youngest
+    return servers, other, youngest
 
 
 class ServerSweep:
@@ -1300,7 +1330,7 @@ class ServerSweep:
             return
         if self.gone_at is None:
             self.gone_at = now
-        servers, youngest = wine_ages(now)
+        servers, _, youngest = wine_ages(now)
         if stale_server_verdict(0, now - self.gone_at, last_exit_was_kill(self.directory), [a for _, a in servers], youngest):
             self.sweep(servers, now - self.gone_at)
 
@@ -1308,9 +1338,11 @@ class ServerSweep:
         for pid, _ in servers:
             subprocess.run(["kill", "-TERM", str(pid)], capture_output=True)
         time.sleep(3)
-        for pid, _ in wine_ages(time.time())[0]:
+        left, other, _ = wine_ages(time.time())
+        for pid, _ in left:
             subprocess.run(["kill", "-9", str(pid)], capture_output=True)
-        dead = wine_procs()
+        # nothing tells which server a process belongs to; those of a server that is gone end by themselves
+        dead = [] if other else wine_procs()
         for pid, _ in dead:
             subprocess.run(["kill", "-9", str(pid)], capture_output=True)
         log(f"cleared the Wine server a session left behind ({gone_for:.0f}s after it ended; {len(servers)} server(s), "
@@ -1963,8 +1995,7 @@ def read_memory_log(path=MEMORY_LOG):
 
 
 def wineserver_alive():
-    out = subprocess.run(["ps", "-Ao", "command="], capture_output=True, text=True).stdout
-    return any(is_wineserver_line(line) for line in out.splitlines())
+    return bool(wineserver_pids())
 
 
 def wine_procs():
