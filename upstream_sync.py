@@ -781,12 +781,12 @@ def judge_by_hand(build, verdict, why, now):
         sys.exit(f"not recorded: build {build} is neither in the launcher's feed nor the installed one; the feed's newest are "
                  + ", ".join(f"{found} ({known[found]})" for found in sorted(known)[-3:]))
     try:
-        launcher_judge(build, verdict, why, now, version=known.get(build) or here[1])
+        launcher_judge(build, verdict, why, now, version=known[build] if build in known else here[1])
     except (OSError, ValueError) as ex:
         sys.exit(f"not recorded: {LAUNCHER_JUDGED} cannot be added to ({ex}); mend or remove it first")
-    log(f"launcher: build {build} judged {verdict}: {why}")
     state = load_state()
     try:
+        log(f"launcher: build {build} judged {verdict}: {why}")
         launcher_check(state, now)
         save_entry(state, LAUNCHER_SOURCE)
     except Exception as ex:
@@ -798,9 +798,12 @@ def judge_by_hand(build, verdict, why, now):
 def launcher_note(st, here, judged, now):
     """What stands about the launcher, or None. `here` is (build, version) of the installed one, or the reason it
     cannot be read. Installing or skipping a version does not end its note: only a verdict does."""
-    if isinstance(here, str):
-        return f"the XIV on Mac on this Mac cannot be read ({here}), so a newer one would not be told here"
     newest, about = st.get("newest"), None
+    if isinstance(here, str):
+        if not (newest and newest[0] > judged):
+            return f"the XIV on Mac on this Mac cannot be read ({here}), so a newer one would not be told here"
+        # the unjudged one the feed has is still told: an app caught halfway through an update reads as none
+        here = (0, f"one that cannot be read ({here})")
     if newest and newest[0] > max(judged, here[0]):
         about, changes = newest[0], newest[2]
         what = f"XIV on Mac {newest[1]} is out and {here[1]} is installed; it waits for a verdict on whether it matters and whether it still loses the camera drag"

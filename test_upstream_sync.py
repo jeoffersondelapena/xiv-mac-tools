@@ -1392,8 +1392,16 @@ class Launcher(unittest.TestCase):
     def test_an_installed_launcher_that_cannot_be_read_is_told_until_it_can(self):
         state = {}
         blind = "the XIV on Mac on this Mac cannot be read (FileNotFoundError: no app), so a newer one would not be told here"
-        self.assertEqual((blind, blind), self.check(state, self.feed(*self.NEW), here=FileNotFoundError("no app")))
-        self.assertEqual((self.OUT.replace("9:00 AM", "10:00 AM"), ) * 2, self.check(state, self.feed(*self.NEW), self.later(hours=1)))
+        self.assertEqual((blind, blind), self.check(state, self.feed(*self.OLD), here=FileNotFoundError("no app")))
+        self.assertEqual((None, blind), self.check(state, self.feed(*self.OLD), self.later(hours=1), here=FileNotFoundError("no app")))
+        self.assertEqual((None, None), self.check(state, self.feed(*self.OLD), self.later(hours=2)))
+
+    def test_an_unjudged_version_is_told_also_while_the_installed_one_cannot_be_read(self):
+        state = {}
+        self.assertEqual((self.OUT, self.OUT), self.check(state, self.feed(*self.NEW)))
+        halfway = self.OUT.replace("and 5.6.2 is installed", "and one that cannot be read (FileNotFoundError: no app) is installed")
+        self.assertEqual((halfway, halfway), self.check(state, self.feed(*self.NEW), self.later(hours=1), here=FileNotFoundError("no app")))
+        self.assertEqual((self.OUT, self.OUT), self.check(state, self.feed(*self.NEW), self.later(hours=2)))
 
     def test_verdicts_are_kept_in_their_order_and_a_broken_file_counts_as_none(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1421,7 +1429,7 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(broken, f.read())
                 self.assertEqual(["judged.json"], os.listdir(folder))
 
-    def by_hand(self, folder, build, feed=None, here=(193, "5.6.2"), look=None):
+    def by_hand(self, folder, build, feed=None, here=(193, "5.6.2"), look=None, log=None):
         """The command on a folder of its own: (the line it printed or the words it ended with, the builds on file)."""
         def fetch(url):
             if isinstance(feed, Exception):
@@ -1432,7 +1440,7 @@ class Launcher(unittest.TestCase):
             if here is None:
                 raise OSError("no app")
             return here
-        swaps = dict(STATE=os.path.join(folder, "state.json"), LAUNCHER_JUDGED=os.path.join(folder, "judged.json"), log=lambda *_: None,
+        swaps = dict(STATE=os.path.join(folder, "state.json"), LAUNCHER_JUDGED=os.path.join(folder, "judged.json"), log=log or (lambda *_: None),
                      installed_launcher=installed, http_text=fetch, set_attention=lambda source, note: True)
         if look:
             swaps["launcher_check"] = look
@@ -1476,6 +1484,20 @@ class Launcher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             self.assertEqual(("Launcher: build 196 judged important; the note could not be looked at (OSError: disk full), the next hourly run does", [196]),
                              self.by_hand(folder, 196, look=look))
+
+    def test_a_log_that_cannot_be_written_is_said_the_same_way(self):
+        def log(line):
+            raise OSError("log closed")
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(("Launcher: build 196 judged important; the note could not be looked at (OSError: log closed), the next hourly run does", [196]),
+                             self.by_hand(folder, 196, log=log))
+
+    def test_a_feed_entry_without_a_version_keeps_its_empty_name_and_takes_no_other(self):
+        nameless = '<?xml version="1.0"?><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0"><channel><item><sparkle:version>198</sparkle:version></item></channel></rss>'
+        with tempfile.TemporaryDirectory() as folder:
+            for here in ((193, "5.6.2"), None):
+                self.assertTrue(self.by_hand(folder, 198, feed=nameless, here=here)[0].startswith("Launcher: build 198 judged important; "), here)
+            self.assertEqual(["", ""], [v["version"] for v in us.launcher_verdicts(os.path.join(folder, "judged.json"))])
 
     def test_the_command_records_the_verdict_and_the_note_goes_at_once(self):
         with tempfile.TemporaryDirectory() as folder:
