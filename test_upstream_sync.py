@@ -1007,7 +1007,7 @@ class CommandLine(unittest.TestCase):
         for args in (["--nonsense"], ["--build"], ["--install-now"], ["--hold"], ["--gear-plan-updated", "x"], ["IINACT"], [""],
                      ["--build", "IINACT", "extra"], ["--install-now", "IINACT", "extra"], ["--release", "IINACT", "extra"],
                      ["--launcher-judged"], ["--launcher-judged", "196", "important"], ["--launcher-judged", "196", "important", " "],
-                     ["--launcher-judged", "5.7.2", "important", "why"], ["--launcher-judged", "196", "fine", "why"]):
+                     ["--launcher-judged", "5.7.2", "important", "why"], ["--launcher-judged", "196", "fine", "why"], ["--launcher-judged", "\u00b2", "important", "why"]):
             self.assertIsNone(us.command(args), args)
 
     def test_the_usage_names_every_option(self):
@@ -1354,10 +1354,18 @@ class Launcher(unittest.TestCase):
         self.assertEqual("XIV on Mac 5.8 is out and 5.6.2 is installed; it waits for a verdict on whether it matters and whether it still loses the camera drag. Changelog: none (noted Dec 20 at 9:00 AM)", new)
         self.assertEqual(new, stands)
 
-    def test_with_no_verdict_at_all_the_newest_is_told_and_one_older_than_the_installed_is_not(self):
+    def test_with_no_verdict_at_all_the_newest_is_told_installed_or_not(self):
         self.assertIn("XIV on Mac 5.7.1 is out and 5.6.2 is installed", self.check({}, self.feed(*self.OLD), judged=())[0])
         self.assertIn("XIV on Mac 5.7.1 is installed without a verdict", self.check({}, self.feed(*self.OLD), here=(195, "5.7.1"), judged=())[0])
-        self.assertEqual((None, None), self.check({}, self.feed(*self.OLD), here=(197, "5.7.3"), judged=()))
+
+    def test_an_installed_build_the_feed_does_not_have_is_told_until_it_is_judged(self):
+        beta = "XIV on Mac 5.7.3 is installed without a verdict on whether it still loses the camera drag (noted Dec 18 at 9:00 AM)"
+        for judged in ((), (195,), (196,)):
+            self.assertEqual((beta, beta), self.check({}, self.feed(*self.NEW), here=(197, "5.7.3"), judged=judged), judged)
+        self.assertEqual((None, None), self.check({}, self.feed(*self.NEW), here=(197, "5.7.3"), judged=(197,)))
+        state = {}
+        self.check(state, self.feed(*self.NEW))
+        self.assertEqual((beta.replace("Dec 18", "Dec 19"), ) * 2, self.check(state, self.feed(*self.NEW), self.later(days=1), here=(197, "5.7.3")))
 
     def test_the_feed_is_read_every_six_hours(self):
         state = {}
@@ -1392,14 +1400,82 @@ class Launcher(unittest.TestCase):
             path = os.path.join(folder, "judged.json")
             self.assertEqual([], us.launcher_verdicts(path))
             us.launcher_judge(195, "unimportant", "nothing needed", self.NOW, path)
-            us.launcher_judge(196, "important", "starts the game after the patch", self.later(days=3), path)
-            self.assertEqual([{"build": 195, "verdict": "unimportant", "why": "nothing needed", "when": "2026-12-18T09:00:00"},
-                              {"build": 196, "verdict": "important", "why": "starts the game after the patch", "when": "2026-12-21T09:00:00"}], us.launcher_verdicts(path))
+            us.launcher_judge(196, "important", "starts the game after the patch", self.later(days=3), path, version="5.7.2")
+            self.assertEqual([{"build": 195, "version": None, "verdict": "unimportant", "why": "nothing needed", "when": "2026-12-18T09:00:00"},
+                              {"build": 196, "version": "5.7.2", "verdict": "important", "why": "starts the game after the patch", "when": "2026-12-21T09:00:00"}], us.launcher_verdicts(path))
             self.assertEqual(["judged.json"], os.listdir(folder))
-            for broken in ("{ not json", '{"build": 196}', '[{"build": "196"}, 7]'):
+            for broken in ("{ not json", '{"build": 196}', '[{"build": "196"}, 7]', '[{"build": true}]'):
                 with open(path, "w") as f:
                     f.write(broken)
                 self.assertEqual([], us.launcher_verdicts(path), broken)
+
+    def test_a_verdict_is_not_written_over_a_file_that_is_not_a_clean_list(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "judged.json")
+            for broken in ("{ not json", '{"build": 196}', '[{"build": 195, "why": "kept"}, {"build": "196"}]', '[{"build": 195}, 7]'):
+                with open(path, "w") as f:
+                    f.write(broken)
+                with self.assertRaises(ValueError, msg=broken):
+                    us.launcher_judge(197, "important", "why", self.NOW, path)
+                with open(path) as f:
+                    self.assertEqual(broken, f.read())
+                self.assertEqual(["judged.json"], os.listdir(folder))
+
+    def by_hand(self, folder, build, feed=None, here=(193, "5.6.2"), look=None):
+        """The command on a folder of its own: (the line it printed or the words it ended with, the builds on file)."""
+        def fetch(url):
+            if isinstance(feed, Exception):
+                raise feed
+            return feed or self.feed(*self.NEW)
+
+        def installed():
+            if here is None:
+                raise OSError("no app")
+            return here
+        swaps = dict(STATE=os.path.join(folder, "state.json"), LAUNCHER_JUDGED=os.path.join(folder, "judged.json"), log=lambda *_: None,
+                     installed_launcher=installed, http_text=fetch, set_attention=lambda source, note: True)
+        if look:
+            swaps["launcher_check"] = look
+        with patched(**swaps):
+            try:
+                said = us.judge_by_hand(build, "important", "a reason", self.NOW)
+            except SystemExit as ex:
+                said = str(ex.code)
+            return said, [v["build"] for v in us.launcher_verdicts()]
+
+    def test_a_build_that_is_neither_in_the_feed_nor_installed_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(("not recorded: build 1960 is neither in the launcher's feed nor the installed one; the feed's newest are 193 (5.6.2), 195 (5.7.1), 196 (5.7.2)", []),
+                             self.by_hand(folder, 1960))
+            self.assertEqual([], os.listdir(folder))
+            self.assertEqual(("Launcher: build 196 judged important; no note stands", [196]), self.by_hand(folder, 196))
+            self.assertEqual("Launcher: build 197 judged important; no note stands", self.by_hand(folder, 197, here=(197, "5.7.3"))[0])
+            self.assertEqual("5.7.3", us.launcher_verdicts(os.path.join(folder, "judged.json"))[-1]["version"])
+            self.assertEqual("not recorded: build 198 is neither in the launcher's feed nor the installed one; the feed's newest are 193 (5.6.2), 195 (5.7.1), 196 (5.7.2)",
+                             self.by_hand(folder, 198, here=None)[0])
+
+    def test_a_feed_that_cannot_be_read_refuses_the_verdict(self):
+        with tempfile.TemporaryDirectory() as folder:
+            said, on_file = self.by_hand(folder, 196, feed=OSError("no route"))
+            self.assertEqual(("not recorded: the launcher's feed cannot be read to check build 196 against (OSError: no route)", []), (said, on_file))
+
+    def test_a_verdict_file_that_cannot_be_added_to_refuses_the_verdict_and_stays(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "judged.json")
+            with open(path, "w") as f:
+                f.write("{ not json")
+            said, _ = self.by_hand(folder, 196)
+            self.assertTrue(said.startswith(f"not recorded: {path} cannot be added to ("), said)
+            self.assertTrue(said.endswith("; mend or remove it first"), said)
+            with open(path) as f:
+                self.assertEqual("{ not json", f.read())
+
+    def test_a_look_that_fails_after_the_verdict_is_said_and_the_verdict_stays(self):
+        def look(state, now):
+            raise OSError("disk full")
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(("Launcher: build 196 judged important; the note could not be looked at (OSError: disk full), the next hourly run does", [196]),
+                             self.by_hand(folder, 196, look=look))
 
     def test_the_command_records_the_verdict_and_the_note_goes_at_once(self):
         with tempfile.TemporaryDirectory() as folder:

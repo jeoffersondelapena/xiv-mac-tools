@@ -704,8 +704,8 @@ def refresh_books(state, now):
     log("limited jobs data refreshed; the plugin takes it up by itself")
 
 
-def newest_launcher(feed):
-    """(build, version, changelog in one line) of the highest build in the launcher's update feed."""
+def launcher_items(feed):
+    """(build, version, changelog in one line) of every version in the launcher's update feed."""
     sparkle = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
     found = []
     for item in ElementTree.fromstring(feed).iter("item"):
@@ -714,7 +714,12 @@ def newest_launcher(feed):
             words = re.sub(r"<[^>]+>", " ", item.findtext("description") or "")
             found.append((int(build), (item.findtext(sparkle + "shortVersionString") or item.findtext("title") or "").strip(),
                           re.sub(r"^Changelog\b\s*", "", re.sub(r"\s+", " ", words).strip())))
-    return max(found)
+    return found
+
+
+def newest_launcher(feed):
+    """The highest build of the feed, as launcher_items gives it."""
+    return max(launcher_items(feed))
 
 
 def installed_launcher(app=LAUNCHER_APP):
@@ -722,6 +727,10 @@ def installed_launcher(app=LAUNCHER_APP):
     with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
         info = plistlib.load(f)
     return int(info["CFBundleVersion"]), info["CFBundleShortVersionString"]
+
+
+def is_verdict(record):
+    return isinstance(record, dict) and type(record.get("build")) is int
 
 
 def launcher_verdicts(path=None):
@@ -732,13 +741,20 @@ def launcher_verdicts(path=None):
             found = json.load(f)
     except (OSError, ValueError):
         return []
-    return [v for v in found if isinstance(v, dict) and isinstance(v.get("build"), int)] if isinstance(found, list) else []
+    return [v for v in found if is_verdict(v)] if isinstance(found, list) else []
 
 
-def launcher_judge(build, verdict, why, now, path=None):
-    """Record a verdict; the note on that build and on every older one goes with the next look."""
+def launcher_judge(build, verdict, why, now, path=None, version=None):
+    """Record a verdict; the note on that build and on every older one goes with the next look. A file that is there
+    and is not a list of verdicts is left as it is and the verdict refused: written over, it would lose the earlier ones."""
     path = path or LAUNCHER_JUDGED
-    records = launcher_verdicts(path) + [{"build": build, "verdict": verdict, "why": why, "when": now.isoformat(timespec="seconds")}]
+    records = []
+    if os.path.exists(path):
+        with open(path) as f:
+            records = json.load(f)
+        if not isinstance(records, list) or not all(is_verdict(v) for v in records):
+            raise ValueError("it is not a list of verdicts")
+    records.append({"build": build, "version": version, "verdict": verdict, "why": why, "when": now.isoformat(timespec="seconds")})
     handle, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".", suffix=".tmp")
     try:
         with os.fdopen(handle, "w") as f:
@@ -750,19 +766,52 @@ def launcher_judge(build, verdict, why, now, path=None):
         raise
 
 
+def judge_by_hand(build, verdict, why, now):
+    """The --launcher-judged command; returns the line to print. Only a build the feed has, or the installed one, is
+    taken: a mistyped number above them would hide every note until the feed had passed it."""
+    try:
+        known = {found: version for found, version, _ in launcher_items(http_text(LAUNCHER_FEED))}
+    except Exception as ex:
+        sys.exit(f"not recorded: the launcher's feed cannot be read to check build {build} against ({type(ex).__name__}: {ex})")
+    try:
+        here = installed_launcher()
+    except Exception:
+        here = None
+    if build not in known and (here is None or build != here[0]):
+        sys.exit(f"not recorded: build {build} is neither in the launcher's feed nor the installed one; the feed's newest are "
+                 + ", ".join(f"{found} ({known[found]})" for found in sorted(known)[-3:]))
+    try:
+        launcher_judge(build, verdict, why, now, version=known.get(build) or here[1])
+    except (OSError, ValueError) as ex:
+        sys.exit(f"not recorded: {LAUNCHER_JUDGED} cannot be added to ({ex}); mend or remove it first")
+    log(f"launcher: build {build} judged {verdict}: {why}")
+    state = load_state()
+    try:
+        launcher_check(state, now)
+        save_entry(state, LAUNCHER_SOURCE)
+    except Exception as ex:
+        return f"{LAUNCHER_SOURCE}: build {build} judged {verdict}; the note could not be looked at ({type(ex).__name__}: {ex}), the next hourly run does"
+    told = state[LAUNCHER_SOURCE].get("told")
+    return f"{LAUNCHER_SOURCE}: build {build} judged {verdict}; " + (f"a note stands: {told}" if told else "no note stands")
+
+
 def launcher_note(st, here, judged, now):
     """What stands about the launcher, or None. `here` is (build, version) of the installed one, or the reason it
     cannot be read. Installing or skipping a version does not end its note: only a verdict does."""
     if isinstance(here, str):
         return f"the XIV on Mac on this Mac cannot be read ({here}), so a newer one would not be told here"
-    newest = st.get("newest")
-    if newest and newest[0] > judged and newest[0] >= here[0]:
-        build, version, changes = newest
-        if st.get("unjudged") != build:
-            st["unjudged"], st["since"] = build, now.isoformat(timespec="seconds")
-        what = (f"XIV on Mac {version} is out and {here[1]} is installed; it waits for a verdict on whether it matters and whether it still loses the camera drag"
-                if build > here[0] else f"XIV on Mac {version} is installed without a verdict on whether it still loses the camera drag")
-        return event_note(f"{what}. Changelog: {changes[:200] or 'none'}", when=datetime.datetime.fromisoformat(st["since"]), noted=True)
+    newest, about = st.get("newest"), None
+    if newest and newest[0] > max(judged, here[0]):
+        about, changes = newest[0], newest[2]
+        what = f"XIV on Mac {newest[1]} is out and {here[1]} is installed; it waits for a verdict on whether it matters and whether it still loses the camera drag"
+    elif here[0] > judged:
+        # also one the feed does not have, a beta put there by hand
+        about, changes = here[0], newest[2] if newest and newest[0] == here[0] else None
+        what = f"XIV on Mac {here[1]} is installed without a verdict on whether it still loses the camera drag"
+    if about is not None:
+        if st.get("unjudged") != about:
+            st["unjudged"], st["since"] = about, now.isoformat(timespec="seconds")
+        return event_note(what if changes is None else f"{what}. Changelog: {changes[:200] or 'none'}", when=datetime.datetime.fromisoformat(st["since"]), noted=True)
     st.pop("unjudged", None), st.pop("since", None)
     silent = st.get("silent_since")
     if silent and (now - datetime.datetime.fromisoformat(silent)).days >= LAUNCHER_SILENT_DAYS:
@@ -1482,7 +1531,7 @@ def command(args):
         return "by hand"
     if args == ["--gear-plan-updated"]:
         return "baseline"
-    if len(args) >= 4 and args[0] == "--launcher-judged" and args[1].isdigit() and args[2] in LAUNCHER_VERDICTS and " ".join(args[3:]).strip():
+    if len(args) >= 4 and args[0] == "--launcher-judged" and args[1].isascii() and args[1].isdigit() and args[2] in LAUNCHER_VERDICTS and " ".join(args[3:]).strip():
         return "verdict"
     return None
 
@@ -1519,12 +1568,7 @@ def cli(args):
         elif asked == "by hand":
             by_hand(args[0], args[1], args[2:])
         elif asked == "verdict":
-            now, state = datetime.datetime.now(), load_state()
-            launcher_judge(int(args[1]), args[2], " ".join(args[3:]).strip(), now)
-            log(f"launcher: build {args[1]} judged {args[2]}: {' '.join(args[3:]).strip()}")
-            launcher_check(state, now)
-            save_entry(state, LAUNCHER_SOURCE)
-            print(f"{LAUNCHER_SOURCE}: build {args[1]} judged {args[2]}; " + (f"a note stands: {state[LAUNCHER_SOURCE]['told']}" if state[LAUNCHER_SOURCE].get("told") else "no note stands"))
+            print(judge_by_hand(int(args[1]), args[2], " ".join(args[3:]).strip(), datetime.datetime.now()))
         else:
             state = load_state()
             gear_plan_updated(state, xivapi_key(), game_version())
