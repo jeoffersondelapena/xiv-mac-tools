@@ -15,8 +15,9 @@ GatherBuddy Reborn lists are regenerated and the settings policy re-applied (gam
 week the wiki data of XIV Helper's limited jobs page is rebuilt and handed to the plugin. When GatherBuddy Reborn or Wrath Combo changes
 version, its settings policy is checked again and re-applied with the game closed.
 
-A launcher newer than the installed one is told in the game too: it no longer updates itself, since 5.7 and 5.7.1
-lose the camera drag.
+A launcher newer than every judged one is told in the game too, until a verdict on it is recorded with
+`--launcher-judged`: it no longer updates itself, since 5.7 and 5.7.1 lose the camera drag, and a version that is
+skipped unread could be one that matters.
 
 By hand, for a change made in a fork itself (pushed first): `--build NAME` runs the fork's workflow and
 queues the verified build exactly as a sync would; `--install-now NAME` places a queued build while the game
@@ -25,7 +26,7 @@ runs, for the player to switch the plugin off and on.
 import datetime, errno, glob, hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 import xml.etree.ElementTree as ElementTree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from attention import ATTENTION, attention_lines, event_note, set_attention  # noqa: E402,F401
+from attention import ATTENTION, attention_lines, event_note, kept, set_attention  # noqa: E402,F401
 
 import portwatch
 
@@ -38,7 +39,9 @@ upstream_sync.py --build NAME                  run the fork's workflow for a cha
 upstream_sync.py --install-now NAME            place a queued build while the game runs
 upstream_sync.py --hold NAME [DAYS] [REASON]   park a fork's sync
 upstream_sync.py --release NAME                end a hold
-upstream_sync.py --gear-plan-updated           take a new baseline for the gear note"""
+upstream_sync.py --gear-plan-updated           take a new baseline for the gear note
+upstream_sync.py --launcher-judged BUILD important|unimportant WHY
+                                               record the verdict on a launcher build; its note goes"""
 HOLD_DAYS = 14   # a parked fork sync wakes on this date, or sooner when the game moves to a new version
 LOG_DIR = os.path.join(BASE, "logs")
 LOG_ARCHIVE = os.path.join(BASE, "wedge-watch", "log-archive")
@@ -67,7 +70,8 @@ BOOKS_LIVE = os.path.join(BASE, "pluginConfigs", "XIVHelper", "limited-jobs.json
 BOOKS_REFRESH_DAYS = 7
 LAUNCHER_SOURCE = "Launcher"
 LAUNCHER_APP = "/Applications/XIV on Mac.app"
-LAUNCHER_DOMAIN = "dezent.XIV-on-Mac"
+LAUNCHER_JUDGED = os.path.join(BASE, "wedge-watch", "launcher-judged.json")
+LAUNCHER_VERDICTS = ("important", "unimportant")
 LAUNCHER_FEED = "https://softwareupdate.xivmac.com/sites/default/files/update_data/xivonmac_appcast.xml"
 LAUNCHER_HOURS = 6
 LAUNCHER_SILENT_DAYS = 7
@@ -720,44 +724,77 @@ def installed_launcher(app=LAUNCHER_APP):
     return int(info["CFBundleVersion"]), info["CFBundleShortVersionString"]
 
 
-def skipped_launcher():
-    """The build the player told the launcher to skip, as text; empty when none."""
-    r = subprocess.run(["defaults", "read", LAUNCHER_DOMAIN, "SUSkippedVersion"], capture_output=True, text=True, timeout=30)
-    return r.stdout.strip() if r.returncode == 0 else ""
-
-
-def launcher_check(state, now, fetch=None, installed=installed_launcher, skipped=skipped_launcher):
-    """The note on a launcher newer than the installed one; None where there is nothing new to say. It goes when that
-    version is installed or skipped in the launcher's own window."""
-    st = state.setdefault(LAUNCHER_SOURCE, {})
-    here, passed = installed(), skipped()
-    told = st.get("build")
-    if told and (here[0] >= told or passed == str(told)):
-        st.pop("build"), st.pop("note", None)
-        set_attention(LAUNCHER_SOURCE, None)
-    last = st.get("checked")
-    if last and (now - datetime.datetime.fromisoformat(last)).total_seconds() < LAUNCHER_HOURS * 3600:
-        return None
+def launcher_verdicts(path=None):
+    """The verdicts recorded on launcher builds, oldest first. A file that cannot be read counts as none, which brings
+    the note back and never hides one."""
     try:
-        build, version, changes = newest_launcher((fetch or http_text)(LAUNCHER_FEED))
+        with open(path or LAUNCHER_JUDGED) as f:
+            found = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [v for v in found if isinstance(v, dict) and isinstance(v.get("build"), int)] if isinstance(found, list) else []
+
+
+def launcher_judge(build, verdict, why, now, path=None):
+    """Record a verdict; the note on that build and on every older one goes with the next look."""
+    path = path or LAUNCHER_JUDGED
+    records = launcher_verdicts(path) + [{"build": build, "verdict": verdict, "why": why, "when": now.isoformat(timespec="seconds")}]
+    handle, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w") as f:
+            json.dump(records, f, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def launcher_note(st, here, judged, now):
+    """What stands about the launcher, or None. `here` is (build, version) of the installed one, or the reason it
+    cannot be read. Installing or skipping a version does not end its note: only a verdict does."""
+    if isinstance(here, str):
+        return f"the XIV on Mac on this Mac cannot be read ({here}), so a newer one would not be told here"
+    newest = st.get("newest")
+    if newest and newest[0] > judged and newest[0] >= here[0]:
+        build, version, changes = newest
+        if st.get("unjudged") != build:
+            st["unjudged"], st["since"] = build, now.isoformat(timespec="seconds")
+        what = (f"XIV on Mac {version} is out and {here[1]} is installed; it waits for a verdict on whether it matters and whether it still loses the camera drag"
+                if build > here[0] else f"XIV on Mac {version} is installed without a verdict on whether it still loses the camera drag")
+        return event_note(f"{what}. Changelog: {changes[:200] or 'none'}", when=datetime.datetime.fromisoformat(st["since"]), noted=True)
+    st.pop("unjudged", None), st.pop("since", None)
+    silent = st.get("silent_since")
+    if silent and (now - datetime.datetime.fromisoformat(silent)).days >= LAUNCHER_SILENT_DAYS:
+        return f"the launcher's update feed has not answered since {kept(datetime.datetime.fromisoformat(silent))}, so a newer XIV on Mac would not be told here"
+    return None
+
+
+def launcher_check(state, now, fetch=None, installed=None, verdicts=None):
+    """The note on the launcher when it is new or has changed, None otherwise. The feed is read every six hours; what
+    stands is looked at, and written again, at every tick."""
+    st = state.setdefault(LAUNCHER_SOURCE, {})
+    last = st.get("checked")
+    if not last or (now - datetime.datetime.fromisoformat(last)).total_seconds() >= LAUNCHER_HOURS * 3600:
+        try:
+            st["newest"] = list(newest_launcher((fetch or http_text)(LAUNCHER_FEED)))
+            st["checked"] = now.isoformat(timespec="seconds")
+            st.pop("silent_since", None)
+        except Exception as ex:
+            st.setdefault("silent_since", now.isoformat(timespec="seconds"))
+            log(f"launcher feed: {type(ex).__name__}: {ex}")
+    try:
+        here = (installed or installed_launcher)()
     except Exception as ex:
-        since = st.setdefault("silent_since", now.isoformat(timespec="seconds"))
-        log(f"launcher feed: {type(ex).__name__}: {ex}")
-        if (now - datetime.datetime.fromisoformat(since)).days < LAUNCHER_SILENT_DAYS or st.get("note"):
-            return None
-        note = event_note("the launcher's update feed cannot be read, so a newer XIV on Mac would not be told here", when=now, noted=True)
-        remember_note(st, LAUNCHER_SOURCE, note)
-        return note
-    st["checked"] = now.isoformat(timespec="seconds")
-    if st.pop("silent_since", None) and st.get("note") and not st.get("build"):
-        st.pop("note")
-        set_attention(LAUNCHER_SOURCE, None)
-    if build <= max(here[0], st.get("build", 0)) or passed == str(build):
-        return None
-    note = event_note(f"XIV on Mac {version} is out and {here[1]} is installed; ask whether it still loses the camera drag before installing it. Changelog: {changes[:200] or 'none'}", when=now, noted=True)
-    st["build"] = build
-    remember_note(st, LAUNCHER_SOURCE, note)
-    return note
+        here = f"{type(ex).__name__}: {ex}"
+    note = launcher_note(st, here, max((v["build"] for v in (verdicts or launcher_verdicts)()), default=0), now)
+    changed = note != st.get("told")
+    if note:
+        st["told"] = note
+    else:
+        st.pop("told", None)
+    set_attention(LAUNCHER_SOURCE, note)
+    return note if changed else None
 
 
 def xivapi_json(url):
@@ -1445,6 +1482,8 @@ def command(args):
         return "by hand"
     if args == ["--gear-plan-updated"]:
         return "baseline"
+    if len(args) >= 4 and args[0] == "--launcher-judged" and args[1].isdigit() and args[2] in LAUNCHER_VERDICTS and " ".join(args[3:]).strip():
+        return "verdict"
     return None
 
 
@@ -1479,6 +1518,13 @@ def cli(args):
             main()
         elif asked == "by hand":
             by_hand(args[0], args[1], args[2:])
+        elif asked == "verdict":
+            now, state = datetime.datetime.now(), load_state()
+            launcher_judge(int(args[1]), args[2], " ".join(args[3:]).strip(), now)
+            log(f"launcher: build {args[1]} judged {args[2]}: {' '.join(args[3:]).strip()}")
+            launcher_check(state, now)
+            save_entry(state, LAUNCHER_SOURCE)
+            print(f"{LAUNCHER_SOURCE}: build {args[1]} judged {args[2]}; " + (f"a note stands: {state[LAUNCHER_SOURCE]['told']}" if state[LAUNCHER_SOURCE].get("told") else "no note stands"))
         else:
             state = load_state()
             gear_plan_updated(state, xivapi_key(), game_version())

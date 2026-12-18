@@ -999,16 +999,19 @@ class CommandLine(unittest.TestCase):
             self.assertEqual("by hand", us.command([word, "IINACT"]))
         self.assertEqual("by hand", us.command(["--hold", "IINACT", "14", "a", "reason"]))
         self.assertEqual("baseline", us.command(["--gear-plan-updated"]))
+        self.assertEqual("verdict", us.command(["--launcher-judged", "196", "important", "starts", "the", "game"]))
         for args in (["--help"], ["-h"], ["--build", "IINACT", "--help"], ["--hold", "IINACT", "-h"]):
             self.assertEqual("help", us.command(args), args)
 
     def test_words_it_does_not_know_are_not_understood(self):
         for args in (["--nonsense"], ["--build"], ["--install-now"], ["--hold"], ["--gear-plan-updated", "x"], ["IINACT"], [""],
-                     ["--build", "IINACT", "extra"], ["--install-now", "IINACT", "extra"], ["--release", "IINACT", "extra"]):
+                     ["--build", "IINACT", "extra"], ["--install-now", "IINACT", "extra"], ["--release", "IINACT", "extra"],
+                     ["--launcher-judged"], ["--launcher-judged", "196", "important"], ["--launcher-judged", "196", "important", " "],
+                     ["--launcher-judged", "5.7.2", "important", "why"], ["--launcher-judged", "196", "fine", "why"]):
             self.assertIsNone(us.command(args), args)
 
     def test_the_usage_names_every_option(self):
-        for word in ("--build", "--install-now", "--hold", "--release", "--gear-plan-updated"):
+        for word in ("--build", "--install-now", "--hold", "--release", "--gear-plan-updated", "--launcher-judged"):
             self.assertIn(word, us.USAGE)
 
     def test_only_a_run_and_a_build_by_hand_share_the_lock(self):
@@ -1017,6 +1020,7 @@ class CommandLine(unittest.TestCase):
         for args in (["--install-now", "P"], ["--hold", "P"], ["--release", "P"]):
             self.assertFalse(us.builds("by hand", args), args)
         self.assertFalse(us.builds("baseline", ["--gear-plan-updated"]))
+        self.assertFalse(us.builds("verdict", ["--launcher-judged", "196", "important", "why"]))
 
     def started(self, args, lock="free"):
         """What a command line set going: (calls, printed, the exit it ended with)."""
@@ -1290,9 +1294,10 @@ class Launcher(unittest.TestCase):
 
     OLD = ((193, "5.6.2", "New Wine"), (195, "5.7.1", "Fixed a start"))
     NEW = OLD + ((196, "5.7.2", "Fixed the mouse."),)
+    OUT = "XIV on Mac 5.7.2 is out and 5.6.2 is installed; it waits for a verdict on whether it matters and whether it still loses the camera drag. Changelog: Fixed the mouse. (noted Dec 18 at 9:00 AM)"
 
-    def check(self, state, feed, now=None, here=(193, "5.6.2"), skipped="195"):
-        """One tick; what it returned, and every note written meanwhile."""
+    def check(self, state, feed, now=None, here=(193, "5.6.2"), judged=(195,)):
+        """One tick: (what it returned as new, the line it left in the notes file)."""
         notes = []
 
         def fetch(_):
@@ -1300,58 +1305,124 @@ class Launcher(unittest.TestCase):
                 raise feed
             return feed
 
-        with mock.patch.object(us, "set_attention", lambda source, note: notes.append((source, note))), mock.patch.object(us, "log", lambda *_: None):
-            return us.launcher_check(state, now or self.NOW, fetch, lambda: here, lambda: skipped), notes
+        def installed():
+            if isinstance(here, Exception):
+                raise here
+            return here
+
+        with patched(set_attention=lambda source, note: notes.append((source, note)), log=lambda *_: None):
+            new = us.launcher_check(state, now or self.NOW, fetch, installed, lambda: [{"build": build} for build in judged])
+        self.assertEqual(["Launcher"], [source for source, _ in notes])
+        return new, notes[0][1]
+
+    def later(self, **passed):
+        return self.NOW + datetime.timedelta(**passed)
 
     def test_the_highest_build_counts_wherever_it_stands_in_the_feed(self):
         self.assertEqual((196, "5.7.2", "Fixed the mouse."), us.newest_launcher(self.feed(self.NEW[2], self.NEW[0], self.NEW[1])))
 
-    def test_a_skipped_version_and_the_installed_one_are_no_news(self):
-        self.assertEqual((None, []), self.check({}, self.feed(*self.OLD)))
-        self.assertEqual((None, []), self.check({}, self.feed(*self.OLD), here=(195, "5.7.1"), skipped=""))
+    def test_a_judged_version_is_no_news_installed_or_not(self):
+        self.assertEqual((None, None), self.check({}, self.feed(*self.OLD)))
+        self.assertEqual((None, None), self.check({}, self.feed(*self.OLD), here=(195, "5.7.1")))
 
-    def test_a_newer_one_is_told_once_and_stands_until_it_is_installed(self):
+    def test_a_version_nobody_judged_is_told_once_and_stands_word_for_word(self):
         state = {}
-        note, written = self.check(state, self.feed(*self.NEW))
-        self.assertEqual("XIV on Mac 5.7.2 is out and 5.6.2 is installed; ask whether it still loses the camera drag before installing it. Changelog: Fixed the mouse. (noted Dec 18 at 9:00 AM)", note)
-        self.assertEqual([("Launcher", note)], written)
-        self.assertEqual([("Launcher", note)], us.reassert_notes(state))
-        day = self.NOW + datetime.timedelta(days=1)
-        self.assertEqual((None, []), self.check(state, self.feed(*self.NEW), day))
-        self.assertEqual((None, [("Launcher", None)]), self.check(state, self.feed(*self.NEW), day, here=(196, "5.7.2")))
-        self.assertEqual([], us.reassert_notes(state))
+        self.assertEqual((self.OUT, self.OUT), self.check(state, self.feed(*self.NEW)))
+        for hours in (1, 7, 30):
+            self.assertEqual((None, self.OUT), self.check(state, self.feed(*self.NEW), self.later(hours=hours)), hours)
 
-    def test_skipping_it_in_the_launcher_ends_the_note_and_the_next_version_is_told(self):
+    def test_installing_it_unjudged_changes_the_note_and_does_not_end_it(self):
         state = {}
         self.check(state, self.feed(*self.NEW))
-        day = self.NOW + datetime.timedelta(days=1)
-        self.assertEqual((None, [("Launcher", None)]), self.check(state, self.feed(*self.NEW), day, skipped="196"))
-        note, _ = self.check(state, self.feed(*self.NEW, (200, "5.8", "")), day + datetime.timedelta(days=1), skipped="196")
-        self.assertIn("XIV on Mac 5.8 is out", note)
-        self.assertIn("Changelog: none", note)
+        installed = "XIV on Mac 5.7.2 is installed without a verdict on whether it still loses the camera drag. Changelog: Fixed the mouse. (noted Dec 18 at 9:00 AM)"
+        self.assertEqual((installed, installed), self.check(state, self.feed(*self.NEW), self.later(days=1), here=(196, "5.7.2")))
+        self.assertEqual((None, installed), self.check(state, self.feed(*self.NEW), self.later(days=2), here=(196, "5.7.2")))
+
+    def test_only_a_verdict_on_it_ends_the_note(self):
+        state = {}
+        self.check(state, self.feed(*self.NEW))
+        self.assertEqual((None, self.OUT), self.check(state, self.feed(*self.NEW), self.later(hours=1), judged=(194, 195)))
+        self.assertEqual((None, None), self.check(state, self.feed(*self.NEW), self.later(hours=2), judged=(195, 196)))
+        self.assertNotIn("told", state["Launcher"])
+        self.assertEqual([], us.reassert_notes(state))
+
+    def test_the_version_after_a_judged_one_is_told_with_its_own_time(self):
+        state = {}
+        self.check(state, self.feed(*self.NEW))
+        self.check(state, self.feed(*self.NEW), self.later(days=1), judged=(196,))
+        new, stands = self.check(state, self.feed(*self.NEW, (200, "5.8", "")), self.later(days=2), judged=(196,))
+        self.assertEqual("XIV on Mac 5.8 is out and 5.6.2 is installed; it waits for a verdict on whether it matters and whether it still loses the camera drag. Changelog: none (noted Dec 20 at 9:00 AM)", new)
+        self.assertEqual(new, stands)
+
+    def test_with_no_verdict_at_all_the_newest_is_told_and_one_older_than_the_installed_is_not(self):
+        self.assertIn("XIV on Mac 5.7.1 is out and 5.6.2 is installed", self.check({}, self.feed(*self.OLD), judged=())[0])
+        self.assertIn("XIV on Mac 5.7.1 is installed without a verdict", self.check({}, self.feed(*self.OLD), here=(195, "5.7.1"), judged=())[0])
+        self.assertEqual((None, None), self.check({}, self.feed(*self.OLD), here=(197, "5.7.3"), judged=()))
 
     def test_the_feed_is_read_every_six_hours(self):
         state = {}
         self.check(state, self.feed(*self.OLD))
-        self.assertEqual((None, []), self.check(state, self.feed(*self.NEW), self.NOW + datetime.timedelta(hours=5)))
-        self.assertIsNotNone(self.check(state, self.feed(*self.NEW), self.NOW + datetime.timedelta(hours=6))[0])
+        self.assertEqual((None, None), self.check(state, self.feed(*self.NEW), self.later(hours=5)))
+        self.assertEqual(self.OUT.replace("9:00 AM", "3:00 PM"), self.check(state, self.feed(*self.NEW), self.later(hours=6))[0])
 
     def test_a_feed_that_stays_unreadable_is_told_after_a_week_and_taken_back_once_it_answers(self):
         state = {}
-        self.assertEqual((None, []), self.check(state, OSError("no route")))
-        self.assertEqual((None, []), self.check(state, OSError("no route"), self.NOW + datetime.timedelta(days=6)))
-        note, _ = self.check(state, OSError("no route"), self.NOW + datetime.timedelta(days=7))
-        self.assertIn("feed cannot be read", note)
-        self.assertEqual((None, []), self.check(state, "<rss/>", self.NOW + datetime.timedelta(days=8)))
-        self.assertEqual((None, [("Launcher", None)]), self.check(state, self.feed(*self.OLD), self.NOW + datetime.timedelta(days=9)))
-        self.assertEqual([], us.reassert_notes(state))
+        self.assertEqual((None, None), self.check(state, OSError("no route")))
+        self.assertEqual((None, None), self.check(state, OSError("no route"), self.later(days=6)))
+        silent = "the launcher's update feed has not answered since Dec 18 at 9:00 AM, so a newer XIV on Mac would not be told here"
+        self.assertEqual((silent, silent), self.check(state, OSError("no route"), self.later(days=7)))
+        self.assertEqual((None, silent), self.check(state, "<rss/>", self.later(days=8)))
+        self.assertEqual((None, None), self.check(state, self.feed(*self.OLD), self.later(days=9)))
+        self.assertEqual((None, None), self.check(state, OSError("no route"), self.later(days=10)))
 
-    def test_a_note_of_a_newer_version_outlives_a_feed_that_fails(self):
+    def test_a_note_of_an_unjudged_version_outlives_a_feed_that_fails(self):
         state = {}
-        note, _ = self.check(state, self.feed(*self.NEW))
-        self.assertEqual((None, []), self.check(state, OSError("no route"), self.NOW + datetime.timedelta(days=9)))
-        self.assertEqual((None, []), self.check(state, self.feed(*self.NEW), self.NOW + datetime.timedelta(days=10)))
-        self.assertEqual([("Launcher", note)], us.reassert_notes(state))
+        self.check(state, self.feed(*self.NEW))
+        self.assertEqual((None, self.OUT), self.check(state, OSError("no route"), self.later(days=9)))
+        self.assertEqual((None, self.OUT), self.check(state, self.feed(*self.NEW), self.later(days=10)))
+
+    def test_an_installed_launcher_that_cannot_be_read_is_told_until_it_can(self):
+        state = {}
+        blind = "the XIV on Mac on this Mac cannot be read (FileNotFoundError: no app), so a newer one would not be told here"
+        self.assertEqual((blind, blind), self.check(state, self.feed(*self.NEW), here=FileNotFoundError("no app")))
+        self.assertEqual((self.OUT.replace("9:00 AM", "10:00 AM"), ) * 2, self.check(state, self.feed(*self.NEW), self.later(hours=1)))
+
+    def test_verdicts_are_kept_in_their_order_and_a_broken_file_counts_as_none(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "judged.json")
+            self.assertEqual([], us.launcher_verdicts(path))
+            us.launcher_judge(195, "unimportant", "nothing needed", self.NOW, path)
+            us.launcher_judge(196, "important", "starts the game after the patch", self.later(days=3), path)
+            self.assertEqual([{"build": 195, "verdict": "unimportant", "why": "nothing needed", "when": "2026-12-18T09:00:00"},
+                              {"build": 196, "verdict": "important", "why": "starts the game after the patch", "when": "2026-12-21T09:00:00"}], us.launcher_verdicts(path))
+            self.assertEqual(["judged.json"], os.listdir(folder))
+            for broken in ("{ not json", '{"build": 196}', '[{"build": "196"}, 7]'):
+                with open(path, "w") as f:
+                    f.write(broken)
+                self.assertEqual([], us.launcher_verdicts(path), broken)
+
+    def test_the_command_records_the_verdict_and_the_note_goes_at_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            notes, printed, write = os.path.join(folder, "attention.txt"), io.StringIO(), us.set_attention
+            with patched(STATE=os.path.join(folder, "state.json"), LAUNCHER_JUDGED=os.path.join(folder, "judged.json"), log=lambda *_: None,
+                         installed_launcher=lambda: (193, "5.6.2"), http_text=lambda url: self.feed(*self.NEW),
+                         set_attention=lambda source, note: write(source, note, notes)):
+                state = {"Other": {"kept": True}}
+                us.launcher_check(state, self.NOW)
+                us.save_state(state)
+                with open(notes) as f:
+                    self.assertEqual("Launcher: " + self.OUT + "\n", f.read())
+                with contextlib.redirect_stdout(printed):
+                    us.cli(["--launcher-judged", "195", "unimportant", "nothing", "needed"])
+                self.assertIn("a note stands: XIV on Mac 5.7.2 is out", printed.getvalue())
+                self.assertTrue(os.path.exists(notes))
+                with contextlib.redirect_stdout(printed):
+                    us.cli(["--launcher-judged", "196", "important", "the mouse is fixed"])
+                self.assertTrue(printed.getvalue().endswith("Launcher: build 196 judged important; no note stands\n"))
+                self.assertFalse(os.path.exists(notes))
+                self.assertEqual([195, 196], [v["build"] for v in us.launcher_verdicts()])
+                self.assertEqual({"kept": True}, us.load_state()["Other"])
+                self.assertNotIn("told", us.load_state()["Launcher"])
 
 
 class AttentionNotes(unittest.TestCase):
